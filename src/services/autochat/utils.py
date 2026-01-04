@@ -1,26 +1,152 @@
+# 用于Lunabot附属服务的通用Utils
 import os
 import os.path as osp
 from os.path import join as pjoin
 from dataclasses import dataclass, field, asdict
-from typing import Any, Dict, Optional, Union
+from typing import Any, Optional, Union
 from datetime import datetime, timedelta
 import yaml
 from copy import deepcopy
-import aiorpcx
 import asyncio
 import traceback
 import orjson
 import random
-import websockets
+try:
+    import uvloop
+    asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
+except ImportError:
+    pass
 
-import uvloop
-asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
+
+SERVICE_NAME = "lunabot-autochat"
+CONFIG_DIR = "config/"
+CONFIG_NAME = "chat.autochat"
+NEED_RPC = True
+
 
 import setproctitle
-setproctitle.setproctitle('lunabot-autochat')
+setproctitle.setproctitle(SERVICE_NAME)
 
 
 # ========================== Utils ========================== #
+
+def count_dict(d: dict, level: int) -> int:
+    """
+    计算字典某个层级的元素个数
+    """
+    if level == 1:
+        return len(d)
+    else:
+        return sum(count_dict(v, level-1) for v in d.values())
+
+class Counter:
+    def __init__(self):
+        self.count = {}
+    def inc(self, key, value=1):
+        self.count[key] = self.count.get(key, 0) + value
+    def get(self, key):
+        return self.count.get(key, 0)
+    def items(self):
+        return self.count.items()
+    def keys(self):
+        return self.count.keys()
+    def values(self):
+        return self.count.values()
+    def __len__(self):
+        return len(self.count)
+    def __str__(self):
+        return str(self.count)
+    def clear(self):
+        self.count.clear()
+    def __getitem__(self, key):
+        return self.count.get(key, 0)
+    def __setitem__(self, key, value):
+        self.count[key] = value
+    def keys(self):
+        return self.count.keys()
+
+def find_by(lst: list[dict[str, Any]], key: str, value: Any, mode="first", convert_to_str=True):
+    """
+    用某个key查找某个dict列表中的元素 mode=first/last/all
+    查找单个时找不到返回None, 查找多个时找不到返回空列表
+    """
+    if mode not in ["first", "last", "all"]:
+        raise Exception("find_by mode must be first/last/all")
+    if convert_to_str:
+        ret = [item for item in lst if key in item and str(item[key]) == str(value)]
+    else:
+        ret = [item for item in lst if key in item and item[key] == value]
+    if not ret: 
+        return None if mode != "all" else []
+    if mode == "first":
+        return ret[0]
+    if mode == "last":
+        return ret[-1]
+    return ret
+
+def unique_by(lst: list[dict[str, Any]], key: str):
+    """
+    获取按某个key去重后的dict列表
+    """
+    val_set = set()
+    ret = []
+    for item in lst:
+        if item[key] not in val_set:
+            val_set.add(item[key])
+            ret.append(item)
+    return ret
+
+def unique_idx_by(lst: list[dict[str, Any]], key: str) -> list[int]:
+    """
+    获取按某个key去重后的dict列表，返回索引
+    """
+    val_set = set()
+    ret = []
+    for idx, item in enumerate(lst):
+        if item[key] not in val_set:
+            val_set.add(item[key])
+            ret.append(idx)
+    return ret
+
+def remove_by(lst: list[dict[str, Any]], key: str, value: Any):
+    """
+    获取删除某个key为某个值的所有项的dict列表
+    """
+    return [item for item in lst if key not in item or item[key] != value]
+
+def find_by_predicate(lst: list[Any], predicate, mode="first"):
+    """
+    用某个条件查找某个列表中的元素 mode=first/last/all
+    查找单个时找不到返回None, 查找多个时找不到返回空列表
+    """
+    if mode not in ["first", "last", "all"]:
+        raise Exception("find_by_func mode must be first/last/all")
+    ret = [item for item in lst if predicate(item)]
+    if not ret: 
+        return None if mode != "all" else []
+    if mode == "first":
+        return ret[0]
+    if mode == "last":
+        return ret[-1]
+    return ret
+
+def unique_by_predicate(lst: list[Any], predicate):
+    """
+    获取按某个条件去重后的dict列表
+    """
+    val_set = set()
+    ret = []
+    for item in lst:
+        if predicate(item) not in val_set:
+            val_set.add(predicate(item))
+            ret.append(item)
+    return ret
+
+def remove_by_predicate(lst: list[Any], predicate):
+    """
+    获取删除某个条件的dict列表
+    """
+    return [item for item in lst if not predicate(item)]
 
 def load_json(file_path: str) -> dict:
     with open(file_path, 'rb') as file:
@@ -28,9 +154,11 @@ def load_json(file_path: str) -> dict:
     
 def dump_json(data: dict, file_path: str, indent: bool = True) -> None:
     os.makedirs(os.path.dirname(file_path), exist_ok=True)
-    with open(file_path, 'wb') as file:
+    tmp_path = f"{file_path}.tmp"
+    with open(tmp_path, 'wb') as file:
         buffer = orjson.dumps(data, option=orjson.OPT_INDENT_2 if indent else 0)
         file.write(buffer)
+    os.replace(tmp_path, file_path)
 
 def loads_json(s: str | bytes) -> dict:
     return orjson.loads(s)
@@ -38,10 +166,10 @@ def loads_json(s: str | bytes) -> dict:
 def dumps_json(data: dict, indent: bool = True) -> str:
     return orjson.dumps(data, option=orjson.OPT_INDENT_2 if indent else 0).decode('utf-8')
 
-async def aload_json(path: str) -> Dict[str, Any]:
+async def aload_json(path: str) -> dict[str, Any]:
     return await asyncio.to_thread(load_json, path)
 
-async def asave_json(data: Dict[str, Any], path: str):
+async def asave_json(data: dict[str, Any], path: str):
     return await asyncio.to_thread(dump_json, data, path)
 
 def get_exc_desc(e: Exception) -> str:
@@ -206,8 +334,6 @@ def get_float_str(value: float, precision: int = 2, remove_zero: bool = True) ->
 
 # ========================== Config ========================== #
 
-CONFIG_DIR = "config/"
-
 @dataclass
 class ConfigData:
     mtime: int
@@ -225,7 +351,7 @@ class ConfigItem:
         return self.config.get(self.key, default, raise_exc)
     
 class Config:
-    _data: Dict[str, ConfigData] = {}
+    _data: dict[str, ConfigData] = {}
 
     def __init__(self, name: str):
         """
@@ -313,7 +439,8 @@ def parse_cfg_num(x: str) -> Union[int, float]:
     except Exception as e:
         raise ValueError(f"无法解析配置数字 '{x}': {e}")
 
-config = Config('chat.autochat')
+if CONFIG_NAME:
+    config = Config(CONFIG_NAME)
 
 
 # ========================== Log ========================== #
@@ -390,7 +517,7 @@ class FileDB:
             del self.data[key]
             self.save()
 
-_file_dbs: Dict[str, FileDB] = {}
+_file_dbs: dict[str, FileDB] = {}
 def get_file_db(path: str) -> FileDB:
     global _file_dbs
     if path not in _file_dbs:
@@ -400,73 +527,77 @@ def get_file_db(path: str) -> FileDB:
 
 # ========================== Rpc ========================== #
 
-class RpcNotConnectedError(Exception):
-    pass
+if NEED_RPC:
+    import websockets
+    import aiorpcx
 
-class RpcSession:
-    def __init__(
-        self, 
-        host: str | ConfigItem, 
-        port: int | ConfigItem, 
-        token: str | ConfigItem,
-        reconnect_interval: int | ConfigItem,
-    ):
-        self.host = host
-        self.port = port
-        self.token = token
-        self.reconnect_interval = reconnect_interval
-        self.session = None
-        self.ws_client = None
-    
-    def is_connected(self):
-        return self.session is not None
+    class RpcNotConnectedError(Exception):
+        pass
 
-    async def connect(self):
-        host = get_cfg_or_value(self.host)
-        port = get_cfg_or_value(self.port)
-        ws = aiorpcx.connect_ws(f'ws://{host}:{port}')
-        self.session: aiorpcx.RPCSession = await ws.__aenter__()
-        self.session.sent_request_timeout = 10000
-        self.ws_client = ws
-        info(f"成功连接到RPC服务器 {host}:{port}")
-    
-    async def close(self):
-        if self.session:
-            await self.ws_client.__aexit__(None, None, None)
+    class RpcSession:
+        def __init__(
+            self, 
+            host: str | ConfigItem, 
+            port: int | ConfigItem, 
+            token: str | ConfigItem,
+            reconnect_interval: int | ConfigItem,
+        ):
+            self.host = host
+            self.port = port
+            self.token = token
+            self.reconnect_interval = reconnect_interval
             self.session = None
             self.ws_client = None
-            info("RPC连接已关闭")
-    
-    async def call(
-        self, 
-        method: str, 
-        *args,
-        timeout: int = config.get('rpc.default_timeout'),
-    ):
-        if not self.is_connected():
-            raise RpcNotConnectedError()
-        args_with_token = [get_cfg_or_value(self.token)] + list(args)
-        try:
-            debug(f"发送RPC请求: {method} {args}")
-            return await asyncio.wait_for(self.session.send_request(method, args_with_token), get_cfg_or_value(timeout))
-        except websockets.exceptions.ConnectionClosed as e:
-            debug(f"RPC连接已关闭: {method} {args} -> {get_exc_desc(e)}")
-            self.session = None
-            raise Exception("RPC连接已关闭")
-        except aiorpcx.RPCError as e:
-            debug(f"RPC请求错误: {method} {args} -> {get_exc_desc(e)}")
-            raise e
+        
+        def is_connected(self):
+            return self.session is not None
 
-    async def run(self, reconnect: bool):
-        while True:
-            reconn_interval = get_cfg_or_value(self.reconnect_interval)
+        async def connect(self):
+            host = get_cfg_or_value(self.host)
+            port = get_cfg_or_value(self.port)
+            ws = aiorpcx.connect_ws(f'ws://{host}:{port}')
+            self.session: aiorpcx.RPCSession = await ws.__aenter__()
+            self.session.sent_request_timeout = 10000
+            self.ws_client = ws
+            info(f"成功连接到RPC服务器 {host}:{port}")
+        
+        async def close(self):
+            if self.session:
+                await self.ws_client.__aexit__(None, None, None)
+                self.session = None
+                self.ws_client = None
+                info("RPC连接已关闭")
+        
+        async def call(
+            self, 
+            method: str, 
+            *args,
+            timeout: int = config.get('rpc.default_timeout'),
+        ):
+            if not self.is_connected():
+                raise RpcNotConnectedError()
+            args_with_token = [get_cfg_or_value(self.token)] + list(args)
             try:
-                if not self.is_connected():
-                    await self.connect()
-                    if not reconnect:
-                        break
-            except Exception as e:
-                warning(f"连接RPC服务器失败: {get_exc_desc(e)}，{reconn_interval}秒后重试")
-            finally:
-                await asyncio.sleep(reconn_interval)
+                debug(f"发送RPC请求: {method} {args}")
+                return await asyncio.wait_for(self.session.send_request(method, args_with_token), get_cfg_or_value(timeout))
+            except websockets.exceptions.ConnectionClosed as e:
+                debug(f"RPC连接已关闭: {method} {args} -> {get_exc_desc(e)}")
+                self.session = None
+                raise Exception("RPC连接已关闭")
+            except aiorpcx.RPCError as e:
+                debug(f"RPC请求错误: {method} {args} -> {get_exc_desc(e)}")
+                raise e
+
+        async def run(self, reconnect: bool):
+            while True:
+                reconn_interval = get_cfg_or_value(self.reconnect_interval)
+                try:
+                    if not self.is_connected():
+                        await self.connect()
+                        if not reconnect:
+                            break
+                except Exception as e:
+                    warning(f"连接RPC服务器失败: {get_exc_desc(e)}，{reconn_interval}秒后重试")
+                finally:
+                    await asyncio.sleep(reconn_interval)
 
