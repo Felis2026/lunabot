@@ -156,7 +156,9 @@ async def _(bot: Bot, event: NoticeEvent):
     try:
         if not (event.notice_type == 'notify' and event.sub_type == 'poke'):
             return
-        if not is_group_msg(event):
+        # NoticeEvent 没有 message_type，按 group_id 过滤非群聊戳一戳
+        group_id = getattr(event, 'group_id', None)
+        if not group_id:
             return
         if not check_superuser(event):
             return
@@ -164,21 +166,21 @@ async def _(bot: Bot, event: NoticeEvent):
         if str(event.target_id) != str(event.self_id) or str(event.user_id) == str(event.self_id):
             return
             
-        if check_group_disabled(event.group_id):
+        if check_group_disabled(group_id):
             return
         
         poke_reply_interval = timedelta(seconds=config.get('group_poke_reply_interval') or 0)
         t = datetime.now()
-        if event.group_id not in group_last_poke_reply_time:
-            group_last_poke_reply_time[event.group_id] = t - poke_reply_interval
+        if group_id not in group_last_poke_reply_time:
+            group_last_poke_reply_time[group_id] = t - poke_reply_interval
         
-        if t - group_last_poke_reply_time[event.group_id] < poke_reply_interval:
+        if t - group_last_poke_reply_time[group_id] < poke_reply_interval:
             return # 冷却中，不理会
         
-        group_last_poke_reply_time[event.group_id] = t
+        group_last_poke_reply_time[group_id] = t
 
         status_img = await get_status_image_cq()
-        await send_group_msg_by_bot(event.group_id, status_img)
+        await send_group_msg_by_bot(group_id, status_img)
 
     except:
         logger.print_exc("回复戳失败")
