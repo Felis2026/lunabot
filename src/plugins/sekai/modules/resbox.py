@@ -396,8 +396,8 @@ pjsk_inventory.check_cdrate(cd).check_wblist(gbl)
 @pjsk_inventory.handle()
 async def _(ctx: SekaiHandlerContext):
     # 背包查询统一按发起者的绑定账号取数，u2 等序号用于切换自身账号。
-    assert_and_reply(not ctx.uid_arg or ctx.uid_arg.startswith('u'),
-                     '请查询自己绑定的账号，可用 u2 等序号切换')
+    from .profile import assert_self_bound_account_only
+    assert_self_bound_account_only(ctx)
     category = _parse_inventory_category(ctx.get_args(), ctx.trigger_cmd)
     await ctx.asend_reply_msg(await get_image_cq(
         await compose_inventory_image(ctx, ctx.user_id, category), low_quality=True, quality=85, subsampling=2,
