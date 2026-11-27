@@ -49,6 +49,18 @@ VALID_SUITE_SOURCE_MODES = ['default', 'oauth', 'public']
 # ================================ 账号访问提示 ================================ #
 SEKAI_QQ_UNAVAILABLE = '暂不为当前 QQ 账号提供 Sekai 服务。'
 SEKAI_GAME_ACCOUNT_UNAVAILABLE = '暂不为当前游戏账号提供查询服务。'
+SEKAI_UNSUPPORTED_AT_UID = '不支持直接通过@QQ指定查询对象'
+SEKAI_UNSUPPORTED_RAW_UID = '不支持直接指定游戏ID查询，请先绑定后再使用'
+
+
+def assert_self_bound_account_only(ctx: SekaiHandlerContext):
+    """限制指令仅查询本人绑定账号，允许 u2 等序号切换自身多号。"""
+    uid_arg = (ctx.uid_arg or '').strip()
+    if not uid_arg or uid_arg.startswith('u'):
+        return
+    if uid_arg.startswith('@'):
+        raise ReplyException(SEKAI_UNSUPPORTED_AT_UID)
+    raise ReplyException(SEKAI_UNSUPPORTED_RAW_UID)
 
 
 # ================================ Suite 来源策略 ================================ #
@@ -966,11 +978,11 @@ async def get_player_bind_id(
             index = int(uid_arg[1:]) - 1
             uid = get_uid_by_index(str(ctx.user_id), index)
         elif uid_arg.startswith('@'):
-            assert_and_reply(is_super, "不支持直接通过@QQ指定查询对象")
+            assert_and_reply(is_super, SEKAI_UNSUPPORTED_AT_UID)
             at_qid = int(uid_arg[1:])
             uid = await get_player_bind_id(ctx, at_qid, check_bind)
         else:
-            assert_and_reply(is_super, "不支持直接指定游戏ID查询，请先绑定后再使用")
+            assert_and_reply(is_super, SEKAI_UNSUPPORTED_RAW_UID)
             uid = uid_arg
             if not validate_uid(ctx, uid):
                 raise ReplyException(f"指定的游戏ID {uid} 不是有效的{region_name}游戏ID")
