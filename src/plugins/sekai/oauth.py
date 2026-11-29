@@ -212,7 +212,10 @@ async def get_oauth_game_data(
         async with get_client_session().get(
             f"{_cloud_base()}/account/sekai/oauth-game-data/{region}/{qid}/{data_type}",
             params=_build_oauth_game_data_params(uid, filter),
-            headers={"X-Sekai-Account-Token": _cloud_token()},
+            headers={
+                "X-Sekai-Account-Token": _cloud_token(),
+                "Accept-Encoding": "zstd, gzip, deflate",
+            },
             verify_ssl=False,
         ) as response:
             try:
