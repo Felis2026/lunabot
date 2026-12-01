@@ -18,3 +18,4 @@ from .stamp import *
 from .stamp_maker import *
 from .vlive import *
 from .birthday import *
+from .mine import *
