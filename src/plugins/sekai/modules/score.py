@@ -10,7 +10,10 @@ from .music import (
     extract_diff, 
     MusicSearchOptions,
     DIFF_COLORS,
+    MusicLevel,
     get_music_diff_level,
+    get_music_diff_level_info,
+    parse_music_level_token,
     is_valid_music,
     get_music_diff_info,
     musicmetas_json,
@@ -481,6 +484,37 @@ async def compose_music_meta_image(ctx: SekaiHandlerContext, mids: list[int]) ->
     add_watermark(canvas)       
     return await canvas.get_img()
 
+def parse_board_level_filter(level_filter: str) -> tuple[str, MusicLevel]:
+    """解析歌曲排行的等级过滤条件，如 >=31+、=30、<=32+。"""
+    raw = (level_filter or '').strip().replace('＞', '>').replace('＜', '<').replace('＝', '=')
+    if len(raw) < 2:
+        raise ValueError(f'无效等级过滤条件: {level_filter}')
+    op = raw[:2] if raw[:2] in ('<=', '>=', '==') else raw[0]
+    if op not in ('<', '>', '=', '<=', '>=', '=='):
+        raise ValueError(f'无效比较符: {level_filter}')
+    target = parse_music_level_token(raw[len(op):])
+    return op, target
+
+
+def match_board_level_filter(actual: Optional[MusicLevel], op: str, target: MusicLevel) -> bool:
+    """判断谱面等级是否满足排行过滤条件；等号未写 + 时同时匹配同整数与 + 档。"""
+    if actual is None:
+        return False
+    if op == '<':
+        return actual < target
+    if op == '>':
+        return actual > target
+    if op == '<=':
+        return actual <= target
+    if op == '>=':
+        return actual >= target
+    if op in ('=', '=='):
+        if target.is_plus:
+            return actual == target
+        return actual.base == target.base
+    return False
+
+
 # 合成歌曲排行图片
 async def compose_music_board_image(
     ctx: SekaiHandlerContext, 
@@ -507,10 +541,9 @@ async def compose_music_board_image(
         assert len(set(skills)) == 1
 
     level_filter_op = None
+    level_filter_level = None
     if level_filter:
-        level_filter_op = level_filter[0] if level_filter[1] != '=' else level_filter[:2]
-        assert level_filter_op in ('<', '>', '=', '<=' ,'>=', '==')
-        level_filter_level = int(level_filter.lstrip('<>='))
+        level_filter_op, level_filter_level = parse_board_level_filter(level_filter)
 
     # 计算分数信息
     keep_one_diff_per_music = (target == 'time')
@@ -546,16 +579,8 @@ async def compose_music_board_image(
             continue
         if diff_filter and row['difficulty'] not in diff_filter:
             continue
-        row['level'] = await get_music_diff_level(ctx, row['music_id'], row['difficulty'])
-        if level_filter_op == '<' and row['level'] >= level_filter_level:
-            continue
-        elif level_filter_op == '>' and row['level'] <= level_filter_level:
-            continue
-        elif level_filter_op == '<=' and row['level'] > level_filter_level:
-            continue
-        elif level_filter_op == '>=' and row['level'] < level_filter_level:
-            continue
-        elif level_filter_op in ('=', '==') and row['level'] != level_filter_level:
+        row['level'] = await get_music_diff_level_info(ctx, row['music_id'], row['difficulty'])
+        if level_filter_op and not match_board_level_filter(row['level'], level_filter_op, level_filter_level):
             continue
         filtered_row.append(row)
 
@@ -574,7 +599,7 @@ async def compose_music_board_image(
         row['music_cover'] = music_covers[i]
         row['music_title'] = (await ctx.md.musics.find_by_id(row['music_id']))['title']
         if 'level' not in row:
-            row['level'] = await get_music_diff_level(ctx, row['music_id'], row['difficulty'])
+            row['level'] = await get_music_diff_level_info(ctx, row['music_id'], row['difficulty'])
 
     # 合成图片
     title_style = TextStyle(font=DEFAULT_BOLD_FONT, size=18, color=BLACK)
@@ -652,7 +677,10 @@ async def compose_music_board_image(
                 with VSplit().set_content_align('c').set_item_align('c').set_sep(vsep).set_item_bg(diff_bg_fn):
                     TextBox("难度", title_style).set_size((None, gh)).set_content_align('c')
                     for row in show_rows:
-                        w = TextBox(f"{row['level']}", TextStyle(DEFAULT_BOLD_FONT, 20, WHITE)) \
+                        level_text = row['level'].text if isinstance(row['level'], MusicLevel) else (
+                            str(row['level']) if row['level'] is not None else '?'
+                        )
+                        w = TextBox(level_text, TextStyle(DEFAULT_BOLD_FONT, 20, WHITE)) \
                             .set_size((None, gh)).set_content_align('c').set_padding((16, 0))
                         w.userdata['diff'] = row['difficulty']
                 # 活动PT/时间
@@ -938,10 +966,14 @@ async def _(ctx: SekaiHandlerContext):
                 break
         args = args.strip()
 
-    # 等级过滤
+    # 等级过滤（支持 >=31+、=30+ 以及全角比较符写法）
     level_filter = ""
     for seg in args.split():
-        if seg.startswith(('>', '<', '=')) and seg.lstrip('<>=').isdigit():
+        if seg.startswith(('>', '<', '=', '＞', '＜', '＝')):
+            try:
+                parse_board_level_filter(seg)
+            except ValueError:
+                continue
             level_filter = seg
             args = args.replace(seg, '', 1)
             break
