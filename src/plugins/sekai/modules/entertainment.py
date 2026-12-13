@@ -818,9 +818,9 @@ async def send_guess_music_hint(gctx: GuessContext):
     elif hint_type == 'title_last':
         msg += f"歌曲标题以\"{music['title'][-1]}\"结尾"
     elif hint_type == 'ma_diff':
-        msg += f"MASTER Lv.{music_diff.level['master']}"
+        msg += f"MASTER Lv.{music_diff.format_level('master')}"
     elif hint_type == 'apd_diff':
-        msg += f"APPEND Lv.{music_diff.level['append']}"
+        msg += f"APPEND Lv.{music_diff.format_level('append')}"
     elif hint_type == 'month':
         time = datetime.fromtimestamp(music['publishedAt'] / 1000.)
         msg += f"发布时间为{time.year}年{time.month}月"

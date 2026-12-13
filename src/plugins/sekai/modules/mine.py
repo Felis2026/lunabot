@@ -668,7 +668,7 @@ async def _calc_music_mining(ctx: SekaiHandlerContext, profile: dict) -> dict:
         ('≤28级', tier_buckets['<=28']),
         ('29～30级', tier_buckets['29~30']),
         ('31～32级', tier_buckets['31~32']),
-        ('33+级', tier_buckets['33+']),
+        ('≥33级', tier_buckets['33+']),
     ]
     return {
         'music_count': len(valid_mids),

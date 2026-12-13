@@ -33,7 +33,38 @@ def _read_chart_cache(path: str, use_cache: bool, return_cache_path: bool = Fals
     return None
 
 
-def _finish_chart_image(image, random_clip_length_rate, max_resolution, cache_path):
+def _build_chart_cache_suffix(difficulty: str, skill: bool, playlevel: str) -> str:
+    """将难度、技能开关与当前展示等级编码为 URL 安全的谱面缓存后缀。"""
+    base_suffix = f"{difficulty}_skill" if skill else difficulty
+    level_tag = str(playlevel or '').strip().replace('+', 'p')
+    if level_tag and level_tag != '?':
+        return f"{base_suffix}_lv{level_tag}"
+    return base_suffix
+
+
+def _cleanup_stale_chart_caches(cache_path: str, music_id: int, difficulty: str, skill: bool) -> None:
+    """删除同一谱面旧等级或无等级后缀的过期 PNG 缓存，避免难度改级后残留旧图。"""
+    cache_dir = Path(cache_path).parent
+    current_name = Path(cache_path).name
+    base_suffix = f"{difficulty}_skill" if skill else difficulty
+    stale_candidates = [cache_dir / f"{music_id}_{base_suffix}.png"]
+    stale_candidates.extend(cache_dir.glob(f"{music_id}_{base_suffix}_lv*.png"))
+    for candidate in stale_candidates:
+        if candidate.name == current_name:
+            continue
+        try:
+            candidate.unlink()
+        except OSError:
+            pass
+
+
+def _finish_chart_image(
+    image,
+    random_clip_length_rate,
+    max_resolution,
+    cache_path,
+    stale_cleanup_key: tuple[int, str, bool] | None = None,
+):
     """按既有规则裁剪、缩放谱面，并原子提交 PNG 缓存。"""
     import uuid
 
@@ -46,6 +77,8 @@ def _finish_chart_image(image, random_clip_length_rate, max_resolution, cache_pa
         try:
             image.save(temp_path, format='PNG')
             os.replace(temp_path, cache_path)
+            if stale_cleanup_key is not None:
+                _cleanup_stale_chart_caches(cache_path, *stale_cleanup_key)
         finally:
             try:
                 os.unlink(temp_path)
@@ -73,10 +106,14 @@ async def generate_music_chart(
     """
     if return_cache_path and not use_cache:
         raise ValueError('返回谱面路径需要启用缓存')
+    playlevel = '?'
+    if diff_info := await get_music_diff_info(ctx, music_id):
+        playlevel = diff_info.format_level(difficulty, '?')
+
     if use_cache:
         await ctx.block_region(f"chart_{music_id}_{difficulty}_{skill}")
-    # 带技能与不带技能的缓存分开
-    cache_path_suffix = difficulty if not skill else f"{difficulty}_skill"
+    # 带技能与不带技能的缓存分开，并纳入当前展示等级以在改级或新增 + 评级时自动失效
+    cache_path_suffix = _build_chart_cache_suffix(difficulty, skill, playlevel)
     cache_path = CHART_CACHE_PATH.format(region=ctx.region, mid=music_id, diff=cache_path_suffix)
     async with LOCAL_IMAGE_IO_LIMIT:
         cached_image = await run_local_io(_read_chart_cache, cache_path, use_cache and not refresh, return_cache_path)
@@ -100,9 +137,6 @@ async def generate_music_chart(
         artist = music['composer']
     else:
         artist = '%s / %s' % (music['composer'], music['arranger'])
-    playlevel = '?'
-    if diff_info := await get_music_diff_info(ctx, music_id):
-        playlevel = diff_info.level.get(difficulty, '?')
 
     logger.info(f'生成谱面图片 mid={music_id} {difficulty}')
     if need_reply:
@@ -168,6 +202,7 @@ async def generate_music_chart(
             img = await run_local_io(
                 _finish_chart_image, img, random_clip_length_rate, MAX_RES,
                 cache_path if use_cache else None,
+                (music_id, difficulty, skill) if use_cache else None,
             )
         logger.info(f'生成 mid={music_id} {difficulty} 谱面图片完成')
         if return_cache_path:

@@ -84,11 +84,97 @@ DIFF_NAMES = [
     ("append", "apd", "Append", "APPEND", "APD", "Apd"), 
 ]
 
+@dataclass(frozen=True, order=True)
+class MusicLevel:
+    """谱面等级键，按整数等级与是否带 + 评级自然排序。"""
+    base: int
+    is_plus: bool = False
+
+    @property
+    def text(self) -> str:
+        return format_music_level(self.base, self.is_plus)
+
+    @property
+    def sort_value(self) -> float:
+        return float(self.base) + (0.5 if self.is_plus else 0.0)
+
+
+def format_music_level(level: int, is_plus: bool = False) -> str:
+    """将整数等级与 isPlus 标志格式化为展示文本，如 31 或 31+。"""
+    return f"{int(level)}+" if is_plus else str(int(level))
+
+
+def normalize_music_level(lv: Union[int, MusicLevel]) -> MusicLevel:
+    """兼容旧版纯整数等级键与新版 MusicLevel。"""
+    if isinstance(lv, MusicLevel):
+        return lv
+    return MusicLevel(int(lv), False)
+
+
+def parse_music_level_token(token: str) -> MusicLevel:
+    """解析单个等级参数（支持 31、31+、31＋），无效时抛出 ValueError。"""
+    raw = (token or "").strip().replace("＋", "+")
+    if not raw:
+        raise ValueError("空等级参数")
+    is_plus = raw.endswith("+")
+    num_part = raw[:-1] if is_plus else raw
+    if not num_part.isdigit():
+        raise ValueError(f"无效等级参数: {token}")
+    base = int(num_part)
+    if base <= 0:
+        raise ValueError(f"等级必须为正整数: {token}")
+    return MusicLevel(base, is_plus)
+
+
+def parse_music_level_filter_range(args: str) -> Tuple[Optional[MusicLevel], Optional[MusicLevel]]:
+    """解析歌曲列表与难度排行的等级筛选范围，返回闭区间 (下限, 上限)。
+
+    未带 + 的单等级（如 31）同时包含 31 与 31+；显式带 +（如 31+）仅精确匹配 31+。
+    双参数范围中，若较大端未带 +（如 30 32），上限自动包含对应的 32+。
+    """
+    tokens = (args or "").strip().split()
+    if not tokens:
+        return None, None
+    if len(tokens) == 1:
+        single = tokens[0]
+        for sep in ('-', '~', '～'):
+            if sep in single:
+                parts = [p for p in single.split(sep) if p]
+                if len(parts) == 2:
+                    tokens = parts
+                    break
+    if len(tokens) == 1:
+        lv = parse_music_level_token(tokens[0])
+        if lv.is_plus:
+            return lv, lv
+        return MusicLevel(lv.base, False), MusicLevel(lv.base, True)
+    if len(tokens) == 2:
+        a = parse_music_level_token(tokens[0])
+        b = parse_music_level_token(tokens[1])
+        lo, hi = (a, b) if a <= b else (b, a)
+        if not hi.is_plus:
+            hi = MusicLevel(hi.base, True)
+        return lo, hi
+    raise ValueError(f"不支持的等级范围参数: {args}")
+
+
 @dataclass
 class MusicDiffInfo:
     level: Dict[str, int] = field(default_factory=dict)
+    is_plus: Dict[str, bool] = field(default_factory=dict)
     note_count: Dict[str, int] = field(default_factory=dict)
     has_append: bool = False
+
+    def get_level(self, diff: str) -> Optional[MusicLevel]:
+        """返回指定难度的规范化等级键，无该难度时返回 None。"""
+        if diff not in self.level:
+            return None
+        return MusicLevel(int(self.level[diff]), bool(self.is_plus.get(diff, False)))
+
+    def format_level(self, diff: str, default: str = '?') -> str:
+        """返回指定难度的展示文本（如 37+），缺失时返回默认值。"""
+        lv = self.get_level(diff)
+        return lv.text if lv is not None else default
 
 VOCAL_CAPTION_MAP_DICT = {
     "エイプリルフールver.": "April Fool",
@@ -1460,22 +1546,28 @@ def extract_diff(text: str, default: str="master") -> Tuple[str, str]:
             return first_name, text.replace(name, "").strip()
     return default, text
 
-# 根据曲目id获取曲目难度信息 格式: 
 async def get_music_diff_info(ctx: SekaiHandlerContext, mid: int) -> MusicDiffInfo:
+    """根据曲目 ID 读取各难度等级、isPlus 标记与物量。"""
     diffs = await ctx.md.music_diffs.find_by('musicId', mid, mode='all')
     ret = MusicDiffInfo()
     for diff in diffs:
         d = diff['musicDifficulty']
         ret.level[d] = diff['playLevel']
+        ret.is_plus[d] = bool(diff.get('isPlus', False))
         ret.note_count[d] = diff['totalNoteCount']
         if d == 'append': 
             ret.has_append = True
     return ret
 
-# 根据歌曲id和难度获取等级，不存在该难度返回None
 async def get_music_diff_level(ctx: SekaiHandlerContext, mid: int, diff: str) -> Optional[int]:
+    """根据歌曲 ID 和难度获取基础整数等级，不存在该难度返回 None。"""
     diff_info = await get_music_diff_info(ctx, mid)
     return diff_info.level.get(diff, None)
+
+async def get_music_diff_level_info(ctx: SekaiHandlerContext, mid: int, diff: str) -> Optional[MusicLevel]:
+    """根据歌曲 ID 和难度获取包含 + 评级的规范化等级，不存在返回 None。"""
+    diff_info = await get_music_diff_info(ctx, mid)
+    return diff_info.get_level(diff)
 
 # 检查歌曲是否有某个难度
 async def check_music_has_diff(ctx: SekaiHandlerContext, mid: int, diff: str) -> bool:
@@ -1600,7 +1692,7 @@ async def compose_music_detail_image(ctx: SekaiHandlerContext, mid: int, title: 
 
     diff_info   = await get_music_diff_info(ctx, mid)
     diffs       = ['easy', 'normal', 'hard', 'expert', 'master', 'append']
-    diff_lvs    = [diff_info.level.get(diff, None) for diff in diffs]
+    diff_lvs    = [diff_info.get_level(diff) for diff in diffs]
     diff_counts = [diff_info.note_count.get(diff, None) for diff in diffs]
     has_append  = diff_info.has_append
 
@@ -1727,11 +1819,11 @@ async def compose_music_detail_image(ctx: SekaiHandlerContext, mid: int, title: 
                     hs = 8 if has_append else 20
                     with HSplit().set_content_align('c').set_item_align('c').set_sep(vs).set_padding(32):
                         with Grid(col_count=(6 if has_append else 5), item_size_mode='fixed').set_sep(hsep=hs, vsep=vs):
-                            # 难度等级
+                            # 难度等级（普通数字与 + 评级统一使用 30px，去掉默认内边距避免裁切）
                             for i, (diff, color) in enumerate(DIFF_COLORS.items()):
                                 if diff_lvs[i] is not None:
-                                    t = TextBox(f"{diff_lvs[i]}", TextStyle(font=DEFAULT_BOLD_FONT, size=32, color=WHITE))
-                                    t.set_bg(roundrect_bg(fill=color, radius=12)).set_size((64, 64)).set_content_align('c').set_overflow('clip')     
+                                    t = TextBox(diff_lvs[i].text, TextStyle(font=DEFAULT_BOLD_FONT, size=30, color=WHITE), overflow='clip')
+                                    t.set_padding(0).set_bg(roundrect_bg(fill=color, radius=12)).set_size((64, 64)).set_content_align('c')
                             # 物量
                             for i, (count, color) in enumerate(zip(diff_counts, DIFF_COLORS.values())):
                                 if count is None: continue
@@ -1819,7 +1911,7 @@ async def compose_music_detail_image(ctx: SekaiHandlerContext, mid: int, title: 
 
 # 合成歌曲列表图片
 async def compose_music_list_image(
-    ctx: SekaiHandlerContext, diff: str, lv_musics: List[Tuple[int, List[Dict]]], qid: int, 
+    ctx: SekaiHandlerContext, diff: str, lv_musics: List[Tuple[Union[int, MusicLevel], List[Dict]]], qid: int, 
     show_id: bool, show_leak: bool, play_result_filter: List[str] = None, show_constant: bool = False,
 ) -> Image.Image:
     for i in range(len(lv_musics)):
@@ -1858,9 +1950,10 @@ async def compose_music_list_image(
                 constants = {}
 
             with VSplit().set_bg(roundrect_bg()).set_padding(16).set_sep(16):
-                lv_musics.sort(key=lambda x: x[0], reverse=False)
-                for lv, musics in lv_musics:
-                    musics.sort(key=lambda x: (constants.get((x['id'], diff), lv + 1), x['publishedAt']), reverse=False)
+                normalized_lv_musics = [(normalize_music_level(lv), musics) for lv, musics in lv_musics]
+                normalized_lv_musics.sort(key=lambda x: x[0], reverse=False)
+                for lv, musics in normalized_lv_musics:
+                    musics.sort(key=lambda x: (constants.get((x['id'], diff), lv.sort_value + 0.9), x['publishedAt']), reverse=False)
 
                     # 获取游玩结果并过滤
                     filtered_musics = []
@@ -1891,7 +1984,7 @@ async def compose_music_list_image(
                     if not filtered_musics: continue
 
                     with VSplit().set_bg(roundrect_bg()).set_padding(8).set_item_align('lt').set_sep(8):
-                        lv_text = TextBox(f"{diff.upper()} {lv}", TextStyle(font=DEFAULT_BOLD_FONT, size=20, color=WHITE))
+                        lv_text = TextBox(f"{diff.upper()} {lv.text}", TextStyle(font=DEFAULT_BOLD_FONT, size=20, color=WHITE))
                         lv_text.set_padding((10, 5)).set_bg(roundrect_bg(fill=DIFF_COLORS[diff], radius=5))
                         
                         with Grid(col_count=10).set_sep(5):
@@ -1907,7 +2000,7 @@ async def compose_music_list_image(
                                             ImageBox(result_img, size=(16, 16), image_size_mode='fill').set_offset((64 - 10, 64 - 10))
                                     if show_constant:
                                         constant = constants.get((music['id'], diff), None)
-                                        constant = str(constant) if constant is not None else f"{lv}.?"
+                                        constant = str(constant) if constant is not None else f"{lv.base}.?"
                                         TextBox(constant, TextStyle(font=DEFAULT_BOLD_FONT, size=18, color=BLACK, 
                                                                     use_shadow=True, shadow_color=DIFF_COLORS[diff])).set_padding(4)
                                     if show_id:
@@ -2116,11 +2209,11 @@ async def compose_music_brief_list_image(
                 publish_time = datetime.fromtimestamp(m['publishedAt'] / 1000)
                 publish_dlt = get_readable_timedelta(publish_time - datetime.now(), precision='d')
                 diffs    = ['easy', 'normal', 'hard', 'expert', 'master', 'append']
-                diff_lvs = [diff_info.level.get(diff, None) for diff in diffs]
+                diff_lvs = [diff_info.get_level(diff) for diff in diffs]
 
                 style1 = TextStyle(font=DEFAULT_BOLD_FONT, size=16, color=(50, 50, 50))
                 style2 = TextStyle(font=DEFAULT_FONT, size=16, color=(70, 70, 70))
-                style3 = TextStyle(font=DEFAULT_BOLD_FONT, size=16, color=WHITE)
+                style3 = TextStyle(font=DEFAULT_BOLD_FONT, size=14, color=WHITE)
 
                 with HSplit().set_content_align('c').set_item_align('c').set_sep(8).set_padding(16):
                     ImageBox(cover, size=(80, 80), shadow=True)
@@ -2134,8 +2227,9 @@ async def compose_music_brief_list_image(
                             Spacer(w=2)
                             for diff, level in zip(diffs, diff_lvs):
                                 if level is not None:
-                                    TextBox(str(level), style3, overflow='clip').set_bg(roundrect_bg(fill=DIFF_COLORS[diff], radius=8)) \
-                                        .set_content_align('c').set_size((28, 28))
+                                    TextBox(level.text, style3, overflow='clip').set_padding(0) \
+                                        .set_bg(roundrect_bg(fill=DIFF_COLORS[diff], radius=8)) \
+                                        .set_content_align('c').set_size((30, 30))
                                     
             if too_far_num:
                 TextBox(f"{too_far_num}首歌曲距离发布>1000天", TextStyle(font=DEFAULT_FONT, size=20, color=(20, 20, 20))).set_padding(8)
@@ -2398,8 +2492,8 @@ async def compose_best30_image(ctx: SekaiHandlerContext, qid: int) -> Image.Imag
             if not await is_valid_music(ctx, mid, leak=False):
                 continue
             music = await ctx.md.musics.find_by_id(mid)
-            level = music_diff_infos[mid].level.get(diff, None)
-            if not level or not music:
+            level = music_diff_infos[mid].get_level(diff)
+            if level is None or not music:
                 continue
             result_type = None
             if results:
@@ -2412,11 +2506,12 @@ async def compose_best30_image(ctx: SekaiHandlerContext, qid: int) -> Image.Imag
                 if full_combo: result_type = "fc"
                 if all_prefect: result_type = "ap"
             rating = None
+            fallback_constant = level.sort_value
             if result_type == 'ap':
-                rating = constants.get((mid, diff), level)
+                rating = constants.get((mid, diff), fallback_constant)
             elif result_type == 'fc':
-                rating = constants.get((mid, diff), level) - (1 if level >= 33 else 1.5)
-            constant_text = str((constants.get((mid, diff), f"{level}.?")))
+                rating = constants.get((mid, diff), fallback_constant) - (1 if level.base >= 33 else 1.5)
+            constant_text = str(constants.get((mid, diff), f"{level.base}.?"))
             if rating is not None:
                 constant_results.append({
                     'mid': mid, 'diff': diff, 'level': level,
@@ -2450,8 +2545,9 @@ async def compose_best30_image(ctx: SekaiHandlerContext, qid: int) -> Image.Imag
                     with HSplit().set_content_align('l').set_item_align('l').set_sep(16).set_padding((24, 20)):
                         with Frame().set_content_align('lt'):
                             ImageBox(cr['cover'], size=(80, 80), shadow=True)
-                            TextBox(str(cr['level']), TextStyle(DEFAULT_BOLD_FONT, 18, WHITE), overflow='clip') \
-                                .set_bg(roundrect_bg(fill=diff_color, radius=16)).set_offset((-16, -16)).set_content_align('c').set_size((32, 32))
+                            TextBox(cr['level'].text, TextStyle(DEFAULT_BOLD_FONT, 18, WHITE), overflow='clip') \
+                                .set_padding(0).set_bg(roundrect_bg(fill=diff_color, radius=10)) \
+                                .set_offset((-16, -14)).set_content_align('c').set_size((42, 28))
 
                         with VSplit().set_content_align('l').set_item_align('l').set_sep(8):
                             TextBox(f"{cr['title']}", TextStyle(DEFAULT_BOLD_FONT, 24, BLACK)).set_w(230)
@@ -2656,7 +2752,7 @@ async def _(ctx: SekaiHandlerContext):
     for diff in diffs:
         mid = diff["musicId"]
         d = diff['musicDifficulty']
-        lv = diff['playLevel']
+        lv = format_music_level(diff['playLevel'], bool(diff.get('isPlus', False)))
         title = (await ctx.md.musics.find_by_id(mid))['title']
         msg += f"【{mid}】{title} - {d} {lv}\n"
     return await ctx.asend_reply_msg(msg.strip())
@@ -2672,11 +2768,11 @@ async def _(ctx: SekaiHandlerContext):
     help_msg = """
 使用方式: 
 所有歌曲: /歌曲列表 ma 
-某个等级歌曲: /歌曲列表 ma 32 
-某个范围歌曲: /歌曲列表 ma 24 32
+某个等级歌曲: /歌曲列表 ma 31 （支持 31+ 精确查询）
+某个范围歌曲: /歌曲列表 ma 28 32
 显示歌曲ID: /歌曲列表 ma 32 id
 过滤游玩结果: /歌曲列表 ma 32 fc     
-按定数表排行: /难度排行 ma 32                   
+按定数表排行: /难度排行 ma 31                   
 """.strip()
 
     args = ctx.get_args().strip()
@@ -2728,38 +2824,27 @@ async def _(ctx: SekaiHandlerContext):
 
     args = args.strip()
     
-    lv, ma_lv, mi_lv = None, None, None
-    try: 
-        lvs = args.split()
-        assert len(lvs) == 2
-        lvs = list(map(int, lvs))
-        ma_lv = max(lvs)
-        mi_lv = min(lvs)
-    except:
-        ma_lv = mi_lv = None
-        try: 
-            lv = int(args)
-        except: 
-            # 只有空参数允许解析失败
-            if args:
-                return await ctx.asend_reply_msg(help_msg)
+    try:
+        mi_lv, ma_lv = parse_music_level_filter_range(args)
+    except ValueError:
+        return await ctx.asend_reply_msg(help_msg)
 
     musics = await get_valid_musics(ctx, leak=show_leak)
 
-    logger.info(f"查询歌曲列表 diff={diff} lv={lv} ma_lv={ma_lv} mi_lv={mi_lv}")
-    lv_musics = {}
+    logger.info(f"查询歌曲列表 diff={diff} mi_lv={mi_lv} ma_lv={ma_lv}")
+    lv_musics: Dict[MusicLevel, List[Dict]] = {}
 
     for music in musics:
         mid = music["id"]
         diff_info = await get_music_diff_info(ctx, mid)
-        if diff not in diff_info.level: continue
-        music_lv = diff_info.level[diff]
-        if ma_lv and music_lv > ma_lv: continue
-        if mi_lv and music_lv < mi_lv: continue
-        if lv and lv != music_lv: continue
-        if music_lv not in lv_musics:
-            lv_musics[music_lv] = []
-        lv_musics[music_lv].append(music)
+        music_lv = diff_info.get_level(diff)
+        if music_lv is None:
+            continue
+        if ma_lv is not None and music_lv > ma_lv:
+            continue
+        if mi_lv is not None and music_lv < mi_lv:
+            continue
+        lv_musics.setdefault(music_lv, []).append(music)
     
     assert_and_reply(lv_musics, "没有找到符合条件的曲目")
     lv_musics = sorted(lv_musics.items(), key=lambda x: x[0], reverse=True)
