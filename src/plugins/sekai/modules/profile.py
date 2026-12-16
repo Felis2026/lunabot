@@ -20,6 +20,7 @@ from .honor import compose_full_honor_image
 from .resbox import get_res_box_info, get_res_icon
 from ...utils.safety import *
 from ...imgtool import shrink_image
+from PIL import ImageFilter, ImageOps
 import tempfile
 
 
@@ -692,13 +693,60 @@ class ProfileBgSettings:
     blur: int = None
     alpha: int = None
     vertical: bool = False
+    legacy: bool = False
 
 PROFILE_BG_IMAGE_PATH = f"{SEKAI_PROFILE_DIR}/profile_bg/" + "{region}/{uid}.jpg"
 profile_bg_settings_db = get_file_db(f"{SEKAI_PROFILE_DIR}/profile_bg_settings.json", logger)
 profile_bg_upload_rate_limit = RateLimit(file_db, logger, 10, 'd', rate_limit_name='个人信息背景上传')
 
-PROFILE_HORIZONTAL_KEYWORDS = ('横屏', '横向', '横版',)
+PROFILE_LEGACY_KEYWORDS = ('legacy', '旧版', '旧横屏',)
+PROFILE_HORIZONTAL_KEYWORDS = ('新版', '横屏', '横向', '横版',)
 PROFILE_VERTICAL_KEYWORDS = ('竖屏', '竖向', '竖版', '纵向',)
+
+
+def _parse_profile_layout_args(args: str) -> tuple[Optional[bool], Optional[bool], str]:
+    """解析个人信息版式关键词，返回 (vertical, legacy, 剩余参数)。
+
+    先匹配旧版关键词，避免「旧横屏」「旧横版」被横屏关键词提前截走。
+    """
+    vertical: Optional[bool] = None
+    legacy: Optional[bool] = None
+    lower = args.lower()
+
+    for keyword in PROFILE_LEGACY_KEYWORDS:
+        idx = lower.find(keyword)
+        if idx != -1:
+            vertical = False
+            legacy = True
+            args = (args[:idx] + args[idx + len(keyword):]).strip()
+            return vertical, legacy, args
+
+    for keyword in PROFILE_VERTICAL_KEYWORDS:
+        idx = lower.find(keyword)
+        if idx != -1:
+            vertical = True
+            legacy = False
+            args = (args[:idx] + args[idx + len(keyword):]).strip()
+            return vertical, legacy, args
+
+    for keyword in PROFILE_HORIZONTAL_KEYWORDS:
+        idx = lower.find(keyword)
+        if idx != -1:
+            vertical = False
+            legacy = False
+            args = (args[:idx] + args[idx + len(keyword):]).strip()
+            return vertical, legacy, args
+
+    return vertical, legacy, args
+
+
+def _format_profile_layout_name(vertical: bool, legacy: bool) -> str:
+    """将版式标记转为可读中文名称。"""
+    if vertical:
+        return '竖屏'
+    if legacy:
+        return '旧版横屏'
+    return '新版横屏'
 
 
 # ======================= 卡牌逻辑（防止循环依赖） ======================= #
@@ -1477,6 +1525,32 @@ def is_user_hide_id(ctx: SekaiHandlerContext, qid: int) -> bool:
     hide_list = profile_db.get("hide_id_list", {}).get(ctx.region, [])
     return qid in hide_list
 
+
+def is_user_hide_deck_name(ctx: SekaiHandlerContext, qid: Optional[int]) -> bool:
+    """读取是否隐藏个人信息卡片中的自定义队伍名称。"""
+    if qid is None:
+        return False
+    hide_list = profile_db.get("hide_deck_name_list", {}).get(ctx.region, [])
+    return qid in hide_list
+
+
+def is_user_hide_power(ctx: SekaiHandlerContext, qid: Optional[int]) -> bool:
+    """读取是否隐藏个人信息卡片中的总综合力与综合力构成。"""
+    if qid is None:
+        return False
+    hide_list = profile_db.get("hide_power_list", {}).get(ctx.region, [])
+    return qid in hide_list
+
+
+def _resolve_profile_target_qid(ctx: SekaiHandlerContext) -> Optional[int]:
+    """解析本次名片查询对应的目标 QQ 号；直接指定原始 UID 时返回 None。"""
+    uid_arg = (ctx.uid_arg or "").strip()
+    if not uid_arg or uid_arg.startswith("u"):
+        return ctx.user_id
+    if uid_arg.startswith("@") and uid_arg[1:].isdigit():
+        return int(uid_arg[1:])
+    return None
+
 def process_hide_uid(ctx: SekaiHandlerContext, uid: int, keep: int=0) -> str:
     """按发起者设置遮蔽 UID，keep 指定保留尾数，未隐藏时返回原值。
 
@@ -1839,8 +1913,1282 @@ def get_register_time(region: str, uid: str) -> datetime:
     except ValueError:
         return None
 
-async def compose_profile_image(ctx: SekaiHandlerContext, basic_profile: dict, vertical: bool=None) -> Image.Image:
-    """读取玩家背景设置与补充信息，绘制横版或竖版个人信息图片。"""
+# ================================ 新版个人信息卡（16:9） ================================ #
+
+_V2_SCALE = 1.25
+
+
+def _v2_s(v: float) -> int:
+    """将 1600×900 基准设计坐标按当前输出倍率换算为整数像素。"""
+    return round(v * _V2_SCALE)
+
+
+_V2_CANVAS_W = _v2_s(1600)
+_V2_CANVAS_H = _v2_s(900)
+
+_V2_NATIVE_OUTER_W = 352
+_V2_NATIVE_OUTER_H = 752
+_V2_NATIVE_DX_L = 15
+_V2_NATIVE_DX_R = 16
+_V2_NATIVE_DY_T = 26
+_V2_NATIVE_BASE_CORNER = 48
+_V2_NATIVE_PORTRAIT_INSET = 3
+_V2_NATIVE_PORTRAIT_RADIUS = 37
+
+_V2_RIGHT_Y = _v2_s(42)
+_V2_RIGHT_H = _v2_s(814)
+_V2_FRAME_SCALE = _V2_RIGHT_H / (_V2_NATIVE_OUTER_H - _V2_NATIVE_DY_T - 14)
+_V2_FRAME_OUTER_W = round(_V2_NATIVE_OUTER_W * _V2_FRAME_SCALE)
+_V2_FRAME_OUTER_H = round(_V2_NATIVE_OUTER_H * _V2_FRAME_SCALE)
+_V2_FRAME_DX_L = round(_V2_NATIVE_DX_L * _V2_FRAME_SCALE)
+_V2_FRAME_DX_R = round(_V2_NATIVE_DX_R * _V2_FRAME_SCALE)
+_V2_FRAME_DY_T = round(_V2_NATIVE_DY_T * _V2_FRAME_SCALE)
+_V2_FRAME_X = _v2_s(14)
+_V2_FRAME_Y = _V2_RIGHT_Y - _V2_FRAME_DY_T
+
+_V2_MID_X = _v2_s(432)
+_V2_MID_W = _v2_s(682)
+_V2_COL_GAP = _v2_s(16)
+_V2_FAR_X = _V2_MID_X + _V2_MID_W + _V2_COL_GAP
+_V2_FAR_W = _v2_s(1572) - _V2_FAR_X
+
+# 轻内存缓存：复用已按目标分辨率裁剪好的默认团背景和固定尺寸 CR 角色标，避免每次重缩放。
+_V2_BG_FIT_CACHE: Dict[Tuple[str, int, int], Image.Image] = {}
+_V2_CR_ICON_CACHE: Dict[Tuple[str, int, int], Image.Image] = {}
+
+_V2_SLATE = (66, 70, 102, 232)
+_V2_SLATE_TEXT = (50, 55, 84, 255)
+_V2_TEAL = (44, 186, 186, 238)
+_V2_TEAL_LIGHT = (78, 208, 218, 240)
+
+_V2_UNITS_SPEC = [
+    ("piapro", ["miku", "rin", "len", "luka", "meiko", "kaito"]),
+    ("light_sound", ["ick", "saki", "hnm", "shiho"]),
+    ("idol", ["mnr", "hrk", "airi", "szk"]),
+    ("street", ["khn", "an", "akt", "toya"]),
+    ("theme_park", ["tks", "emu", "nene", "rui"]),
+    ("school_refusal", ["knd", "mfy", "ena", "mzk"]),
+]
+
+
+def _v2_draw_rounded_fill(
+    img: Image.Image,
+    box: Tuple[int, int, int, int],
+    radius: int,
+    fill,
+    outline: Optional[Tuple[int, int, int, int]] = None,
+    width: int = 1,
+):
+    """在独立透明图层绘制圆角形状再做 alpha 合成，避免 Pillow 直接覆盖底层透明通道。"""
+    x0, y0, x1, y1 = int(round(box[0])), int(round(box[1])), int(round(box[2])), int(round(box[3]))
+    w, h = max(1, x1 - x0 + 1), max(1, y1 - y0 + 1)
+    layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    if isinstance(fill, LinearGradient):
+        c1, c2 = fill.c1, fill.c2
+        c1 = c1 if len(c1) == 4 else (*c1, 255)
+        c2 = c2 if len(c2) == 4 else (*c2, 255)
+        gdr = ImageDraw.Draw(layer)
+        for gx in range(w):
+            t = gx / max(1, w - 1)
+            col = tuple(round(c1[k] + (c2[k] - c1[k]) * t) for k in range(4))
+            gdr.line([(gx, 0), (gx, h - 1)], fill=col)
+        mask = Image.new("L", (w, h), 0)
+        ImageDraw.Draw(mask).rounded_rectangle((0, 0, w - 1, h - 1), radius=radius, fill=255)
+        layer.putalpha(mask)
+        if outline is not None:
+            ImageDraw.Draw(layer).rounded_rectangle((0, 0, w - 1, h - 1), radius=radius, fill=None, outline=outline, width=width)
+    else:
+        col = fill if len(fill) == 4 else (*fill, 255)
+        ImageDraw.Draw(layer).rounded_rectangle((0, 0, w - 1, h - 1), radius=radius, fill=col, outline=outline, width=width)
+    img.alpha_composite(layer, (x0, y0))
+
+
+def _v2_draw_gradient_bar(
+    img: Image.Image,
+    box: Tuple[int, int, int, int],
+    radius: int,
+    c1: Tuple[int, int, int, int],
+    c2: Tuple[int, int, int, int],
+):
+    x0, y0, x1, y1 = int(round(box[0])), int(round(box[1])), int(round(box[2])), int(round(box[3]))
+    w, h = max(1, x1 - x0), max(1, y1 - y0)
+    grad = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    gdr = ImageDraw.Draw(grad)
+    for gx in range(w):
+        t = gx / max(1, w - 1)
+        col = tuple(round(c1[k] + (c2[k] - c1[k]) * t) for k in range(4))
+        gdr.line([(gx, 0), (gx, h - 1)], fill=col)
+    mask = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, w - 1, h - 1), radius=radius, fill=255)
+    grad.putalpha(Image.composite(grad.getchannel("A"), Image.new("L", (w, h), 0), mask))
+    img.alpha_composite(grad, (x0, y0))
+
+
+def _v2_draw_alpha_line(img: Image.Image, p0: Tuple[int, int], p1: Tuple[int, int], fill: Tuple[int, int, int, int], width: int = 1):
+    x0, y0 = min(p0[0], p1[0]), min(p0[1], p1[1])
+    x1, y1 = max(p0[0], p1[0]), max(p0[1], p1[1])
+    lw, lh = max(1, x1 - x0 + width), max(1, y1 - y0 + width)
+    layer = Image.new("RGBA", (lw, lh), (0, 0, 0, 0))
+    ImageDraw.Draw(layer).line([(p0[0] - x0, p0[1] - y0), (p1[0] - x0, p1[1] - y0)], fill=fill, width=width)
+    img.alpha_composite(layer, (x0, y0))
+
+
+def _v2_draw_text_alpha(
+    img: Image.Image,
+    pos: Tuple[int, int],
+    text: str,
+    font,
+    fill: Tuple[int, int, int, int],
+    shadow: Optional[Tuple[int, int, int, int]] = None,
+    offset: Tuple[int, int] = (1, 1),
+    anchor: str = "la",
+):
+    """通过透明局部图层 alpha 合成绘制阴影与半透明文字，避免 Pillow 直接覆盖目标画布 alpha。"""
+    if not text:
+        return
+    need_layer = shadow is not None or (len(fill) == 4 and fill[3] < 255)
+    if not need_layer:
+        ImageDraw.Draw(img).text(pos, text, font=font, fill=fill, anchor=anchor)
+        return
+
+    px, py = int(round(pos[0])), int(round(pos[1]))
+    bbox = ImageDraw.Draw(img).textbbox((px, py), text, font=font, anchor=anchor)
+    ox, oy = offset
+    pad = 2
+    x0 = max(0, min(img.width - 1, min(bbox[0], bbox[0] + ox) - pad))
+    y0 = max(0, min(img.height - 1, min(bbox[1], bbox[1] + oy) - pad))
+    x1 = min(img.width, max(bbox[2], bbox[2] + ox) + pad)
+    y1 = min(img.height, max(bbox[3], bbox[3] + oy) + pad)
+    lw, lh = max(1, x1 - x0), max(1, y1 - y0)
+
+    # 先将阴影与主文字分别在独立透明层合成，再叠加到主画布，保证抗锯齿边缘和半透明阴影干净不发糊。
+    if shadow is not None:
+        sh_layer = Image.new("RGBA", (lw, lh), (0, 0, 0, 0))
+        ImageDraw.Draw(sh_layer).text((px - x0 + ox, py - y0 + oy), text, font=font, fill=shadow, anchor=anchor)
+        img.alpha_composite(sh_layer, (x0, y0))
+
+    fg_layer = Image.new("RGBA", (lw, lh), (0, 0, 0, 0))
+    ImageDraw.Draw(fg_layer).text((px - x0, py - y0), text, font=font, fill=fill, anchor=anchor)
+    img.alpha_composite(fg_layer, (x0, y0))
+
+
+def _v2_region_luminance(img: Image.Image, box: Tuple[int, int, int, int]) -> float:
+    """采样已绘制毛玻璃画布指定区域的感知亮度（0~255），用于局部深浅文字自适应。"""
+    x0 = max(0, min(img.width - 1, int(round(box[0]))))
+    y0 = max(0, min(img.height - 1, int(round(box[1]))))
+    x1 = max(x0 + 1, min(img.width, int(round(box[2]))))
+    y1 = max(y0 + 1, min(img.height, int(round(box[3]))))
+    sample = img.crop((x0, y0, x1, y1)).convert("RGB").resize((8, 8), Image.Resampling.BILINEAR)
+    px = list(sample.getdata())
+    return sum(0.299 * r + 0.587 * g + 0.114 * b for r, g, b in px) / max(1, len(px))
+
+
+def _v2_is_dark_region(img: Image.Image, box: Tuple[int, int, int, int], threshold: float = 138.0) -> bool:
+    """判断毛玻璃局部区域是否偏暗。"""
+    return _v2_region_luminance(img, box) < threshold
+
+
+def _v2_draw_shadow_text(
+    img: Image.Image,
+    pos: Tuple[int, int],
+    text: str,
+    font,
+    fill: Tuple[int, int, int, int],
+    shadow: Tuple[int, int, int, int] = (0, 0, 0, 180),
+    offset: Tuple[int, int] = (1, 2),
+    anchor: str = "la",
+):
+    _v2_draw_text_alpha(img, pos, text, font, fill, shadow=shadow, offset=offset, anchor=anchor)
+
+
+def _v2_draw_crisp_text(
+    img: Image.Image,
+    pos: Tuple[int, int],
+    text: str,
+    font,
+    fill: Tuple[int, int, int, int],
+    halo: bool = False,
+    anchor: str = "la",
+    shadow: Optional[Tuple[int, int, int, int]] = None,
+    shadow_offset: Tuple[int, int] = (0, 1),
+):
+    eff_shadow = shadow if shadow is not None else ((255, 255, 255, 90) if halo else None)
+    _v2_draw_text_alpha(img, pos, text, font, fill, shadow=eff_shadow, offset=shadow_offset, anchor=anchor)
+
+
+def _v2_composite_shadow_box(
+    dst: Image.Image,
+    im: Image.Image,
+    pos: Tuple[int, int],
+    radius: int = 4,
+    offset: Tuple[int, int] = (0, 3),
+    alpha: int = 110,
+):
+    im = im.convert("RGBA")
+    pad = radius * 2 + 4
+    sh = Image.new("RGBA", (im.width + pad * 2, im.height + pad * 2), (0, 0, 0, 0))
+    a = im.getchannel("A").point(lambda v: int(v * alpha / 255))
+    sh.paste((12, 16, 28, 255), (pad, pad), a)
+    sh = sh.filter(ImageFilter.GaussianBlur(radius))
+    dst.alpha_composite(sh, (pos[0] - pad + offset[0], pos[1] - pad + offset[1]))
+    dst.alpha_composite(im, pos)
+
+
+# 暗底提亮后的 5 色图例点，避免深蓝背景下蓝/紫色块融入底图
+_V2_LIFTED_TP_DOT_COLORS = {
+    "卡牌": (118, 184, 255, 255),
+    "区域道具": (184, 156, 255, 255),
+    "角色": (244, 144, 190, 255),
+    "MySEKAI": (86, 214, 200, 255),
+    "称号": (248, 204, 96, 255),
+}
+
+
+def _v2_draw_pjsk_ribbon(
+    img: Image.Image,
+    x: int,
+    y: int,
+    w_top: int,
+    h: int,
+    slant: int,
+    text: str,
+    font,
+    text_x: int,
+    text_color: Tuple[int, int, int, int] = _V2_SLATE_TEXT,
+    fill: Tuple[int, int, int, int] = (246, 249, 255, 165),
+    outline: Tuple[int, int, int, int] = (170, 186, 212, 72),
+):
+    """绘制贴齐卡片左沿的斜切半透缎带标题底，与同卡信息盒保持一致透明度，并用 4 倍超采样消除斜边锯齿。"""
+    ss = 4
+    pad = 12
+    cw = w_top + pad * 2
+    ch = h + pad * 2
+    hi_w, hi_h = cw * ss, ch * ss
+    ox, oy = pad * ss, pad * ss
+    wt, wb, hh = w_top * ss, (w_top - slant) * ss, h * ss
+    poly = [(ox, oy), (ox + wt, oy), (ox + wb, oy + hh), (ox, oy + hh)]
+
+    rib = Image.new("RGBA", (hi_w, hi_h), (0, 0, 0, 0))
+    ImageDraw.Draw(rib).polygon(poly, fill=fill)
+    edge = Image.new("RGBA", (hi_w, hi_h), (0, 0, 0, 0))
+    ImageDraw.Draw(edge).line([poly[0], poly[1], poly[2], poly[3]], fill=outline, width=ss)
+    rib = Image.alpha_composite(rib, edge)
+    img.alpha_composite(rib.resize((cw, ch), Image.Resampling.LANCZOS), (x - pad, y - pad))
+
+    ImageDraw.Draw(img).text((text_x, y + h // 2), text, font=font, fill=text_color, anchor="lm")
+
+
+def _v2_draw_segmented_smooth_bar(
+    img: Image.Image,
+    box: Tuple[int, int, int, int],
+    radius: int,
+    segments: List[Tuple[int, Tuple[int, int, int, int]]],
+    track_fill: Tuple[int, int, int, int],
+):
+    """绘制微凹半透外槽与零白线无缝衔接的多段综合力色带。"""
+    x0, y0, x1, y1 = int(round(box[0])), int(round(box[1])), int(round(box[2])), int(round(box[3]))
+    w, h = max(4, x1 - x0), max(4, y1 - y0)
+    _v2_draw_rounded_fill(img, (x0, y0, x1, y1), radius=radius, fill=track_fill)
+
+    inset = 1
+    iw, ih = max(2, w - inset * 2), max(2, h - inset * 2)
+    ir = max(1, radius - inset)
+    bar = Image.new("RGBA", (iw, ih), (0, 0, 0, 0))
+    dr = ImageDraw.Draw(bar)
+    total = max(1, sum(v for v, _ in segments))
+    cur = 0
+    for idx, (val, col) in enumerate(segments):
+        if val <= 0:
+            continue
+        seg_w = round(iw * val / total) if idx < len(segments) - 1 else (iw - cur)
+        seg_w = max(5, seg_w) if idx < len(segments) - 1 else max(0, iw - cur)
+        end_x = min(iw, cur + seg_w)
+        if end_x > cur:
+            dr.rectangle((cur, 0, end_x - 1, ih - 1), fill=col)
+        cur = end_x
+
+    sheen = Image.new("RGBA", (iw, ih), (0, 0, 0, 0))
+    sdr = ImageDraw.Draw(sheen)
+    for sy in range(ih):
+        t = sy / max(1, ih - 1)
+        if t < 0.45:
+            a = int(round((1.0 - t / 0.45) * 46))
+            sdr.line([(0, sy), (iw - 1, sy)], fill=(255, 255, 255, a))
+        elif t > 0.65:
+            a = int(round(((t - 0.65) / 0.35) * 28))
+            sdr.line([(0, sy), (iw - 1, sy)], fill=(18, 24, 42, a))
+    bar = Image.alpha_composite(bar, sheen)
+
+    mask = Image.new("L", (iw, ih), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, iw - 1, ih - 1), radius=ir, fill=255)
+    bar.putalpha(Image.composite(bar.getchannel("A"), Image.new("L", (iw, ih), 0), mask))
+    img.alpha_composite(bar, (x0 + inset, y0 + inset))
+
+
+def _v2_nine_slice_exact(base: Image.Image, target_w: int, target_h: int, c: int = _V2_NATIVE_BASE_CORNER) -> Image.Image:
+    base = base.convert("RGBA")
+    bw, bh = base.size
+    mw, mh = max(1, target_w - 2 * c), max(1, target_h - 2 * c)
+    res = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))
+    res.alpha_composite(base.crop((0, 0, c, c)), (0, 0))
+    res.alpha_composite(base.crop((bw - c, 0, bw, c)), (target_w - c, 0))
+    res.alpha_composite(base.crop((0, bh - c, c, bh)), (0, target_h - c))
+    res.alpha_composite(base.crop((bw - c, bh - c, bw, bh)), (target_w - c, target_h - c))
+    res.alpha_composite(base.crop((c, 0, bw - c, c)).resize((mw, c), Image.Resampling.LANCZOS), (c, 0))
+    res.alpha_composite(base.crop((c, bh - c, bw - c, bh)).resize((mw, c), Image.Resampling.LANCZOS), (c, target_h - c))
+    res.alpha_composite(base.crop((0, c, c, bh - c)).resize((c, mh), Image.Resampling.LANCZOS), (0, c))
+    res.alpha_composite(base.crop((bw - c, c, bw, bh - c)).resize((c, mh), Image.Resampling.LANCZOS), (target_w - c, c))
+    return res
+
+
+def _v2_extract_combination_part_ids(frame_entry: dict, default_cid: int) -> List[int]:
+    """从玩家框记录中提取 WL2 六部件 ID，缺失时按角色编号回退同色六件。"""
+    raw_ids = frame_entry.get("playerFramePartIds") or frame_entry.get("partIds")
+    if isinstance(raw_ids, list) and len(raw_ids) >= 6:
+        return [int(x) for x in raw_ids[:6]]
+    raw_parts = frame_entry.get("playerFrameParts") or frame_entry.get("parts")
+    if isinstance(raw_parts, list) and len(raw_parts) >= 6:
+        sorted_parts = sorted(raw_parts, key=lambda x: x.get("seq", 0))
+        pids = [int(x.get("playerFramePartId") or x.get("partId") or x.get("id")) for x in sorted_parts[:6] if isinstance(x, dict)]
+        if len(pids) == 6:
+            return pids
+    fallback_id = 20000 + max(1, min(26, int(default_cid or 1)))
+    return [fallback_id] * 6
+
+
+async def _load_v2_vertical_frame(
+    ctx: SekaiHandlerContext,
+    uid: str,
+    detail_profile: Optional[dict],
+    leader_cid: int,
+) -> Tuple[Optional[Image.Image], int]:
+    """加载并合成游戏原生 352×752 比例的 WL1 / WL2 竖卡框，结果写入磁盘缓存。"""
+    try:
+        frames = get_player_frames(ctx, uid, detail_profile)
+        frame_entry = find_by(frames, "playerFrameAttachStatus", "first") or find_by(frames, "playerFrameAttachStatus", "attach")
+        if not frame_entry:
+            return None, 14
+
+        frame_id = int(frame_entry["playerFrameId"])
+        frame = await ctx.md.player_frames.find_by_id(frame_id)
+        if not frame:
+            return None, 14
+        frame_group = await ctx.md.player_frame_groups.find_by_id(frame["playerFrameGroupId"])
+        if not frame_group:
+            return None, 14
+
+        asset_name = frame_group["assetbundleName"]
+        is_combo = frame_group.get("playerFrameType") == "combination" or asset_name == "frame_0002"
+        dyb_native = 11 if is_combo else 14
+        ow, oh = _V2_NATIVE_OUTER_W, _V2_NATIVE_OUTER_H
+        dxl, dxr, dyt = _V2_NATIVE_DX_L, _V2_NATIVE_DX_R, _V2_NATIVE_DY_T
+        bw, bh = ow - dxl - dxr, oh - dyt - dyb_native
+
+        if not is_combo:
+            cache_path = f"{SEKAI_ASSET_DIR}/player_frames/{ctx.region}/v2_vertical_{asset_name}_{frame_id}.png"
+            if os.path.exists(cache_path):
+                return open_image(cache_path).convert("RGBA"), dyb_native
+
+            base_dir = f"player_frame/{asset_name}/{frame_id}/vertical/"
+            base, lb, rb, lt, rt, ct = await batch_gather(
+                ctx.rip.img(base_dir + "frame_base.png", allow_error=False),
+                ctx.rip.img(base_dir + "frame_leftbottom.png", allow_error=False),
+                ctx.rip.img(base_dir + "frame_rightbottom.png", allow_error=False),
+                ctx.rip.img(base_dir + "frame_lefttop.png", allow_error=False),
+                ctx.rip.img(base_dir + "frame_righttop.png", allow_error=False),
+                ctx.rip.img(base_dir + "frame_centertop.png", allow_error=False),
+            )
+
+            def _compose_wl1() -> Image.Image:
+                canvas = Image.new("RGBA", (ow, oh), (0, 0, 0, 0))
+                canvas.alpha_composite(_v2_nine_slice_exact(base, bw, bh), (dxl, dyt))
+                for im_part, pos in [
+                    (lb, (0, oh - 352)),
+                    (rb, (ow - 72, oh - 352)),
+                    (lt, (0, 0)),
+                    (rt, (ow - 130, 0)),
+                    (ct, ((ow - 108) // 2, 0)),
+                ]:
+                    canvas.alpha_composite(im_part.convert("RGBA"), pos)
+                return canvas
+
+            img = await run_in_pool(_compose_wl1)
+            create_parent_folder(cache_path)
+            img.save(cache_path)
+            return img, dyb_native
+
+        pids = _v2_extract_combination_part_ids(frame_entry, leader_cid)
+        parts_sig = "_".join(str(pid) for pid in pids)
+        cache_path = f"{SEKAI_ASSET_DIR}/player_frames/{ctx.region}/v2_vertical_{asset_name}_{frame_id}_{parts_sig}.png"
+        if os.path.exists(cache_path):
+            return open_image(cache_path).convert("RGBA"), dyb_native
+
+        def _p(pid: int, fn: str) -> str:
+            return f"player_frame/{asset_name}/{frame_id}/{pid}/vertical/{fn}"
+
+        imgs = await batch_gather(
+            ctx.rip.img(_p(pids[0], "frame_base.png"), allow_error=False),
+            ctx.rip.img(_p(pids[3], "frame_parts4_left.png"), allow_error=False),
+            ctx.rip.img(_p(pids[5], "frame_parts6_left.png"), allow_error=False),
+            ctx.rip.img(_p(pids[4], "frame_parts5_right.png"), allow_error=False),
+            ctx.rip.img(_p(pids[5], "frame_parts6_right.png"), allow_error=False),
+            ctx.rip.img(_p(pids[0], "frame_parts1_left.png"), allow_error=False),
+            ctx.rip.img(_p(pids[1], "frame_parts2_left.png"), allow_error=False),
+            ctx.rip.img(_p(pids[0], "frame_parts1_right.png"), allow_error=False),
+            ctx.rip.img(_p(pids[2], "frame_parts3_right.png"), allow_error=False),
+            ctx.rip.img(_p(pids[0], "frame_parts1_center.png"), allow_error=False),
+        )
+
+        def _compose_wl2() -> Image.Image:
+            canvas = Image.new("RGBA", (ow, oh), (0, 0, 0, 0))
+            canvas.alpha_composite(_v2_nine_slice_exact(imgs[0], bw, bh), (dxl, dyt))
+            placements = [
+                (imgs[1], (0, oh - 352)),
+                (imgs[2], (0, oh - 352)),
+                (imgs[3], (ow - 72, oh - 352)),
+                (imgs[4], (ow - 72, oh - 352)),
+                (imgs[5], (0, 0)),
+                (imgs[6], (0, 0)),
+                (imgs[7], (ow - 130, 0)),
+                (imgs[8], (ow - 130, 0)),
+                (imgs[9], ((ow - 108) // 2, 0)),
+            ]
+            for im_part, pos in placements:
+                canvas.alpha_composite(im_part.convert("RGBA"), pos)
+            return canvas
+
+        img = await run_in_pool(_compose_wl2)
+        create_parent_folder(cache_path)
+        img.save(cache_path)
+        return img, dyb_native
+    except Exception as e:
+        logger.warning(f"加载新版竖卡框失败，回退无框样式: {get_exc_desc(e)}")
+        return None, 14
+
+
+async def _load_v2_leader_portrait(
+    ctx: SekaiHandlerContext,
+    leader_card: Optional[dict],
+    after_training: bool,
+    fallback_thumb: Optional[Image.Image],
+) -> Image.Image:
+    """按匹配竖图、立绘抠图、整卡卡面、缩略图的顺序加载队长立绘。"""
+    if leader_card:
+        ab = leader_card["assetbundleName"]
+        at_key = "after_training" if after_training else "normal"
+        # 优先复用本地已有高清竖版匹配图，不触发跨服无效下载。
+        for reg in dict.fromkeys([ctx.region, "jp", "cn"]):
+            local_match = os.path.join(
+                SEKAI_ASSET_DIR, "rip", reg, "character", "member_cutout", ab, f"{at_key}.assets", "sprite", "player_cell_matching.png"
+            )
+            if os.path.exists(local_match):
+                try:
+                    return open_image(local_match).convert("RGBA")
+                except Exception:
+                    pass
+        for rel in (
+            f"character/member_cutout/{ab}/{at_key}.png",
+            f"character/member/{ab}/card_{at_key}.png",
+        ):
+            try:
+                im = await ctx.rip.img(rel, use_cache=True)
+                if im is not None and im != UNKNOWN_IMG:
+                    return im.convert("RGBA")
+            except Exception:
+                pass
+    if fallback_thumb is not None:
+        return fallback_thumb.convert("RGBA")
+    return Image.new("RGBA", (367, 814), (48, 54, 72, 255))
+
+
+async def _load_v2_challenge_sticker(ctx: SekaiHandlerContext, chal_cid: Optional[int]) -> Optional[Image.Image]:
+    """加载挑战 Live 角色官方 SD 贴纸，不可用时回退角色头像。"""
+    if not chal_cid:
+        return None
+    rel = f"character/character_sd_l/chr_sp_{chal_cid}.png"
+    try:
+        im = await ctx.rip.img(rel, use_cache=True)
+        if im is not None and im != UNKNOWN_IMG:
+            return im.convert("RGBA")
+    except Exception:
+        pass
+    for reg in ("cn", "jp"):
+        local_p = os.path.join(SEKAI_ASSET_DIR, "rip", reg, "character", "character_sd_l", f"chr_sp_{chal_cid}.png")
+        if os.path.exists(local_p):
+            try:
+                return open_image(local_p).convert("RGBA")
+            except Exception:
+                pass
+    try:
+        return get_chara_icon_by_chara_id(chal_cid).convert("RGBA")
+    except Exception:
+        return None
+
+
+def _v2_make_top_cr_badge(icon_raw: Image.Image, gw: int, gh: int) -> Tuple[Image.Image, int]:
+    """在官方 384×192 原分辨率上为最高 CR 角色叠加轻盈暖金微光、淡香槟金托底与细亮金描边。"""
+    src = icon_raw.convert("RGBA")
+    sw, sh = src.size
+    pad_hi = 24
+    cw, ch = sw + pad_hi * 2, sh + pad_hi * 2
+    box = (pad_hi + 18, pad_hi + 28, pad_hi + 376, pad_hi + 164)
+    rad = 68
+
+    out = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+
+    glow = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    ImageDraw.Draw(glow).rounded_rectangle(box, radius=rad, fill=(255, 208, 72, 165))
+    glow = glow.filter(ImageFilter.GaussianBlur(8))
+    glow.putalpha(glow.getchannel("A").point(lambda v: min(92, int(v * 0.46))))
+    out.alpha_composite(glow)
+
+    fill_layer = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    ImageDraw.Draw(fill_layer).rounded_rectangle(box, radius=rad, fill=(255, 242, 192, 148))
+    out.alpha_composite(fill_layer)
+
+    out.alpha_composite(src, (pad_hi, pad_hi))
+
+    rim = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    ImageDraw.Draw(rim).rounded_rectangle(box, radius=rad, outline=(238, 184, 62, 205), width=4)
+    out.alpha_composite(rim)
+
+    pad_dst = round(pad_hi * gw / sw)
+    return out.resize((gw + pad_dst * 2, gh + pad_dst * 2), Image.Resampling.LANCZOS), pad_dst
+
+
+def _v2_extract_stats(basic_profile: dict) -> dict:
+    """从基础资料中提取综合力构成、协力实绩、全角色 CR 与最高挑战 Live 记录。"""
+    tp = basic_profile.get("totalPower") or {}
+    mv = basic_profile.get("userMultiLiveTopScoreCount") or {}
+
+    ranks: Dict[str, int] = {}
+    top_chara, top_rank = None, -1
+    user_charas = basic_profile.get("userCharacters") or []
+    for _, members in _V2_UNITS_SPEC:
+        for ch in members:
+            cid = int(get_cid_by_nickname(ch))
+            item = find_by(user_charas, "characterId", cid)
+            rk = int(item.get("characterRank", 0)) if item else 0
+            ranks[ch] = rk
+            if rk > top_rank:
+                top_rank = rk
+                top_chara = ch
+
+    chal_cid, chal_rank, chal_score = None, 0, 0
+    solo_raw = basic_profile.get("userChallengeLiveSoloResult")
+    if solo_raw:
+        solo = sorted(solo_raw, key=lambda x: x.get("highScore", 0), reverse=True)[0] if isinstance(solo_raw, list) else solo_raw
+        if isinstance(solo, dict) and solo.get("characterId"):
+            chal_cid = int(solo["characterId"])
+            chal_score = int(solo.get("highScore", 0))
+            stages = find_by(basic_profile.get("userChallengeLiveSoloStages") or [], "characterId", chal_cid, mode="all") or []
+            chal_rank = max((int(st.get("rank", 0)) for st in stages), default=0)
+
+    return {
+        "total_power": int(tp.get("totalPower", 0) or 0),
+        "tp_parts": [
+            ("卡牌", int(tp.get("basicCardTotalPower", 0) or 0), (88, 148, 232, 240)),
+            ("区域道具", int(tp.get("areaItemBonus", 0) or 0), (144, 114, 218, 240)),
+            ("角色", int(tp.get("characterRankBonus", 0) or 0), (226, 118, 166, 240)),
+            (
+                "MySEKAI",
+                int(tp.get("mysekaiGateLevelBonus", 0) or 0) + int(tp.get("mysekaiFixtureGameCharacterPerformanceBonus", 0) or 0),
+                (62, 186, 174, 240),
+            ),
+            ("称号", int(tp.get("honorBonus", 0) or 0), (228, 178, 68, 240)),
+        ],
+        "mvp": int(mv.get("mvp", 0) or 0),
+        "super_star": int(mv.get("superStar", 0) or 0),
+        "deck_id": (basic_profile.get("userDeck") or {}).get("deckId"),
+        "deck_name": (basic_profile.get("userDeck") or {}).get("name") or "",
+        "ranks": ranks,
+        "top_chara": top_chara,
+        "top_rank": max(0, top_rank),
+        "chal_cid": chal_cid,
+        "chal_rank": chal_rank,
+        "chal_score": chal_score,
+    }
+
+
+def _v2_get_fitted_unit_bg(unit: Optional[str]) -> Image.Image:
+    """按团体随机挑选默认背景并缓存裁剪后的目标分辨率 RGB 底图。"""
+    bg_name = random.choice(GROUP_BG_NAMES.get(unit, COMMON_BG_NAMES)) if unit else random.choice(COMMON_BG_NAMES)
+    key = (bg_name, _V2_CANVAS_W, _V2_CANVAS_H)
+    cached = _V2_BG_FIT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    raw = SekaiHandlerContext.from_region("jp").static_imgs.get(bg_name).convert("RGB")
+    fitted = ImageOps.fit(raw, (_V2_CANVAS_W, _V2_CANVAS_H), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+    _V2_BG_FIT_CACHE[key] = fitted
+    return fitted
+
+
+def _v2_get_resized_cr_icon(ctx: SekaiHandlerContext, ch: str, gw: int, gh: int) -> Image.Image:
+    """缓存按新版面板尺寸缩放后的官方 CR 角色图标。"""
+    key = (ch, gw, gh)
+    cached = _V2_CR_ICON_CACHE.get(key)
+    if cached is not None:
+        return cached
+    im = ctx.static_imgs.get(f"chara_rank_icon/{ch}.png").convert("RGBA").resize((gw, gh), Image.Resampling.LANCZOS)
+    _V2_CR_ICON_CACHE[key] = im
+    return im
+
+
+def _v2_draw_foreground(
+    img: Image.Image,
+    ctx: SekaiHandlerContext,
+    basic_profile: dict,
+    stats: dict,
+    unit: str,
+    use_custom_bg: bool,
+    leader_portrait: Image.Image,
+    frame_native: Optional[Image.Image],
+    dyb_native: int,
+    honor_imgs: List[Image.Image],
+    deck_card_imgs: List[Image.Image],
+    chal_sticker: Optional[Image.Image],
+    uid_display: str,
+    watermark: str,
+    hide_deck_name: bool = False,
+    hide_power: bool = False,
+) -> Image.Image:
+    """在已绘制毛玻璃底层的 16:9 画布上按当前倍率同步合成全部前景卡片与文本。"""
+    img = img.convert("RGBA")
+    s = _v2_s
+
+    right_overall_dark = use_custom_bg and _v2_is_dark_region(
+        img, (_V2_MID_X, _V2_RIGHT_Y, _V2_FAR_X + _V2_FAR_W, _V2_RIGHT_Y + _V2_RIGHT_H), threshold=132.0
+    )
+
+    if use_custom_bg:
+        ink = {
+            "primary": (20, 24, 34, 255),
+            "secondary": (44, 52, 68, 255),
+            "muted": (68, 76, 94, 255),
+            "hairline": (255, 255, 255, 130),
+            "hairline_dark": (25, 34, 52, 42),
+            "soft_box": (246, 249, 255, 168 if right_overall_dark else 132),
+            "soft_box_edge": (206, 218, 238, 78) if right_overall_dark else (170, 186, 212, 56),
+            "bar_track": (40, 48, 68, 66),
+            "use_halo": True,
+        }
+    else:
+        ink = {
+            "primary": (22, 26, 38, 255),
+            "secondary": (46, 54, 72, 255),
+            "muted": (72, 82, 102, 255),
+            "hairline": (255, 255, 255, 125),
+            "hairline_dark": (25, 34, 52, 34),
+            "soft_box": (238, 243, 251, 165),
+            "soft_box_edge": (166, 182, 208, 78),
+            "bar_track": (44, 54, 74, 56),
+            "use_halo": False,
+        }
+
+    # 1) 左侧竖卡（支持 WL1 / WL2 原生比例终章框与无框紧阴影默认态）
+    frame_scaled = frame_native.resize((_V2_FRAME_OUTER_W, _V2_FRAME_OUTER_H), Image.Resampling.LANCZOS) if frame_native else None
+    dyb = round(dyb_native * _V2_FRAME_SCALE)
+    base_w = _V2_FRAME_OUTER_W - _V2_FRAME_DX_L - _V2_FRAME_DX_R
+    base_h = _V2_FRAME_OUTER_H - _V2_FRAME_DY_T - dyb
+    inset = max(1, round(_V2_NATIVE_PORTRAIT_INSET * _V2_FRAME_SCALE)) if frame_scaled else 0
+    inner_w = base_w - 2 * inset
+    inner_h = base_h - 2 * inset
+    radius = round(_V2_NATIVE_PORTRAIT_RADIUS * _V2_FRAME_SCALE) if frame_scaled else s(22)
+
+    fitted = ImageOps.fit(leader_portrait.convert("RGBA"), (inner_w, inner_h), method=Image.Resampling.LANCZOS, centering=(0.5, 0.22))
+    grad = Image.new("RGBA", (inner_w, inner_h), (0, 0, 0, 0))
+    dr_g = ImageDraw.Draw(grad)
+    start_y = int(inner_h * 0.48)
+    span = max(1, inner_h - start_y)
+    for gy in range(start_y, inner_h):
+        a = int(round(((gy - start_y) / span) ** 1.42 * 218))
+        dr_g.line([(0, gy), (inner_w, gy)], fill=(12, 15, 26, a))
+    fitted = Image.alpha_composite(fitted, grad)
+
+    mask = Image.new("L", (inner_w, inner_h), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, inner_w - 1, inner_h - 1), radius=radius, fill=255)
+    hero = Image.new("RGBA", (_V2_FRAME_OUTER_W, _V2_FRAME_OUTER_H), (0, 0, 0, 0))
+    if frame_scaled is None:
+        sh_im = Image.new("RGBA", (inner_w, inner_h), (0, 0, 0, 0))
+        sh_im.paste((16, 22, 36, 255), (0, 0), mask)
+        _v2_composite_shadow_box(hero, sh_im, (_V2_FRAME_DX_L, _V2_FRAME_DY_T), radius=s(8), offset=(0, s(4)), alpha=80)
+    hero.paste(fitted, (_V2_FRAME_DX_L + inset, _V2_FRAME_DY_T + inset), mask)
+
+    cx = _V2_FRAME_DX_L + base_w // 2
+    y_bot = _V2_FRAME_DY_T + base_h - (s(42) if frame_scaled else s(30))
+
+    target_mw = round(base_w * 0.84)
+    if honor_imgs:
+        mh_raw = honor_imgs[0]
+        honor_h = round(mh_raw.height * target_mw / mh_raw.width)
+        mh = mh_raw.resize((target_mw, honor_h), Image.Resampling.LANCZOS)
+        main_x0 = cx - mh.width // 2
+        main_x1 = main_x0 + mh.width
+        subs = [h.resize((round(h.width * honor_h / h.height), honor_h), Image.Resampling.LANCZOS) for h in honor_imgs[1:3]]
+        if subs:
+            sy_sub = y_bot - honor_h
+            if len(subs) == 2:
+                if subs[0].width + subs[1].width + s(10) > mh.width:
+                    sc = (mh.width - s(10)) / (subs[0].width + subs[1].width)
+                    subs = [s_im.resize((round(s_im.width * sc), round(s_im.height * sc)), Image.Resampling.LANCZOS) for s_im in subs]
+                    sy_sub = y_bot - subs[0].height
+                _v2_composite_shadow_box(hero, subs[0], (main_x0, sy_sub), radius=s(3), offset=(0, s(2)), alpha=105)
+                _v2_composite_shadow_box(hero, subs[1], (main_x1 - subs[1].width, sy_sub), radius=s(3), offset=(0, s(2)), alpha=105)
+            else:
+                _v2_composite_shadow_box(hero, subs[0], (cx - subs[0].width // 2, sy_sub), radius=s(3), offset=(0, s(2)), alpha=105)
+            y_bot = sy_sub - s(7)
+        sy_main = y_bot - mh.height
+        _v2_composite_shadow_box(hero, mh, (main_x0, sy_main), radius=s(3), offset=(0, s(2)), alpha=105)
+        y_bot = sy_main - s(13)
+
+    lv_raw = ctx.static_imgs.get("lv_rank_bg.png").convert("RGBA")
+    lv_w = s(158)
+    lv_h = round(lv_raw.height * lv_w / lv_raw.width)
+    ly = y_bot - lv_h
+    lx = cx - lv_w // 2
+    hero.alpha_composite(lv_raw.resize((lv_w, lv_h), Image.Resampling.LANCZOS), (lx, ly))
+    f_lv = get_font(DEFAULT_FONT, round(30 * lv_w / 180))
+    ImageDraw.Draw(hero).text(
+        (lx + round(112 * lv_w / 180), ly + lv_h // 2 - 1),
+        str(basic_profile["user"]["rank"]),
+        font=f_lv,
+        fill=WHITE,
+        anchor="lm",
+    )
+    y_bot = ly - s(9)
+
+    _v2_draw_shadow_text(hero, (cx, y_bot), uid_display, get_font(DEFAULT_FONT, s(15)), (236, 241, 250, 255), offset=(1, 1), anchor="md")
+    y_bot -= s(28)
+    draw_unity_richtext_single_line_centered(
+        hero,
+        cx,
+        y_bot,
+        truncate(basic_profile["user"]["name"], 64),
+        base_size=s(29),
+        max_w=base_w - s(44),
+        default_color=WHITE,
+        default_bold=True,
+        on_light_glass=False,
+        force_shadow=(0, 0, 0, 195),
+    )
+
+    if frame_scaled is not None:
+        hero.alpha_composite(frame_scaled, (0, 0))
+    else:
+        _v2_draw_rounded_fill(
+            hero,
+            (_V2_FRAME_DX_L, _V2_FRAME_DY_T, _V2_FRAME_DX_L + base_w - 1, _V2_FRAME_DY_T + base_h - 1),
+            radius=radius,
+            fill=(0, 0, 0, 0),
+            outline=(24, 30, 48, 38),
+            width=1,
+        )
+    img.alpha_composite(hero, (_V2_FRAME_X, _V2_FRAME_Y))
+
+    # 2) 中列顶：简介卡（支持 Unity 富文本，空简介且无推特时居中显示队长所属团徽）
+    gap_y = s(16)
+    m1_y, m1_h = _V2_RIGHT_Y, s(180)
+    m2_y, m2_h = m1_y + m1_h + gap_y, s(322)
+    m3_y, m3_h = m2_y + m2_h + gap_y, _V2_RIGHT_Y + _V2_RIGHT_H - (m2_y + m2_h + gap_y)
+    r1_y, r1_h = _V2_RIGHT_Y, s(180)
+    r2_y, r2_h = r1_y + r1_h + gap_y, _V2_RIGHT_Y + _V2_RIGHT_H - (r1_y + r1_h + gap_y)
+
+    user_profile = basic_profile.get("userProfile") or {}
+    raw_word = user_profile.get("word") or ""
+    twitter = (user_profile.get("twitterId") or "").strip()
+    bx, by, bw_in, bh_in = _V2_MID_X + s(24), m1_y + s(20), _V2_MID_W - s(48), m1_h - s(40)
+    cur_y, rem_h = by, bh_in
+    if twitter:
+        ph = s(26)
+        f_tw = get_font(DEFAULT_FONT, s(14))
+        tw_txt = f"@ {twitter}"
+        x_sz = s(14)
+        pw = int(round(s(10) + s(15) + s(6) + get_text_width(f_tw, tw_txt) + s(10)))
+        _v2_draw_rounded_fill(img, (bx, cur_y, bx + pw, cur_y + ph), radius=s(6), fill=ink["soft_box"], outline=ink["soft_box_edge"], width=1)
+        x_ic = ctx.static_imgs.get("x_icon.png").resize((x_sz, x_sz), Image.Resampling.LANCZOS).convert("RGBA")
+        img.alpha_composite(x_ic, (bx + s(10), cur_y + (ph - x_sz) // 2))
+        _v2_draw_crisp_text(img, (bx + s(30), cur_y + ph // 2), tw_txt, f_tw, ink["primary"], halo=False, anchor="lm")
+        cur_y += ph + s(12)
+        rem_h = (by + bh_in) - cur_y
+
+    if raw_word.strip():
+        plain_len = len(re.sub(r"<[^>]+>", "", raw_word).strip())
+        has_size_tag = bool(re.search(r"<size\s*=", raw_word, re.I))
+        if not twitter and not has_size_tag and "\n" not in raw_word and plain_len <= 18:
+            bio_base = s(26)
+        elif plain_len > 65 or raw_word.count("\n") >= 3:
+            bio_base = s(21)
+        else:
+            bio_base = s(24)
+        # 签名字号较大，降低暗底阈值避免灰蓝毛玻璃误翻白字；真暗底时采用柔和白配合轻投影。
+        bio_dark = _v2_is_dark_region(img, (bx, cur_y, bx + bw_in, by + bh_in), threshold=118.0)
+        draw_unity_richtext_multiline_box(
+            img,
+            bx,
+            cur_y,
+            bw_in,
+            rem_h,
+            raw_word,
+            base_size=bio_base,
+            default_color=(236, 241, 250, 245) if bio_dark else ink["primary"],
+            on_light_glass=not bio_dark,
+            center_if_single_line=True,
+            min_size=s(14),
+            max_size=s(62),
+        )
+    elif not twitter:
+        logo = get_unit_logo(unit).convert("RGBA")
+        lh = min(s(76), bh_in - s(18))
+        lw = round(logo.width * lh / logo.height)
+        logo = logo.resize((lw, lh), Image.Resampling.LANCZOS)
+        logo.putalpha(logo.getchannel("A").point(lambda v: int(v * 0.68)))
+        img.alpha_composite(logo, (bx + (bw_in - lw) // 2, by + (bh_in - lh) // 2))
+
+    # 3) 中列中：6×3 乐曲完成表 + 斜切白缎带「协力实绩」+ 官方图标 MVP / SUPER STAR
+    diffs = list(DIFF_COLORS.items())
+    diff_count = basic_profile.get("userMusicDifficultyClearCount") or []
+    ic_sz, ic_gap, col_gap, col_w = s(26), s(12), s(8), s(94)
+    table_w = ic_sz + ic_gap + col_w * 6 + col_gap * 5
+    x0 = _V2_MID_X + (_V2_MID_W - table_w) // 2
+    hdr_h, row_h, row_gap = s(32), s(42), s(14)
+    y0 = m2_y + s(24)
+    grid_x = x0 + ic_sz + ic_gap
+    f_diff = get_font(DEFAULT_BOLD_FONT, s(15))
+    f_num = get_font(DEFAULT_FONT, s(22))
+
+    dr = ImageDraw.Draw(img)
+    for j, (diff, color) in enumerate(diffs):
+        col_x = grid_x + j * (col_w + col_gap)
+        _v2_draw_rounded_fill(img, (col_x, y0, col_x + col_w, y0 + hdr_h), radius=s(6), fill=color)
+        dr.text((col_x + col_w // 2, y0 + hdr_h // 2), diff.upper(), font=f_diff, fill=WHITE, anchor="mm")
+
+    rows = [
+        ("icon_clear.png", "liveClear", "clear"),
+        ("icon_fc.png", "fullCombo", "fc"),
+        ("icon_ap.png", "allPerfect", "ap"),
+    ]
+    rows_top = y0 + hdr_h + s(13)
+    m2_top_dark = use_custom_bg and _v2_is_dark_region(img, (grid_x, rows_top, x0 + table_w, rows_top + 3 * row_h + 2 * row_gap))
+    a_even = (166 if m2_top_dark else 132) if use_custom_bg else 160
+    a_odd = (122 if m2_top_dark else 82) if use_custom_bg else 112
+    cell_border = ((200, 214, 236, 68) if m2_top_dark else (166, 182, 208, 48)) if use_custom_bg else (166, 182, 208, 72)
+    for i, (icon_fn, field, res_key) in enumerate(rows):
+        ry = rows_top + i * (row_h + row_gap)
+        ic = ctx.static_imgs.get(icon_fn).resize((ic_sz, ic_sz), Image.Resampling.LANCZOS).convert("RGBA")
+        img.alpha_composite(ic, (x0, ry + (row_h - ic_sz) // 2))
+        for j, (diff, _) in enumerate(diffs):
+            col_x = grid_x + j * (col_w + col_gap)
+            cell_fill = (244, 248, 254, a_even) if j % 2 == 0 else (238, 243, 251, a_odd)
+            _v2_draw_rounded_fill(img, (col_x, ry, col_x + col_w, ry + row_h), radius=s(6), fill=cell_fill, outline=cell_border, width=1)
+            row_item = find_by(diff_count, "musicDifficultyType", diff)
+            val = int(row_item.get(field, 0)) if row_item else 0
+            _v2_draw_shadow_text(
+                img,
+                (col_x + col_w // 2, ry + row_h // 2),
+                str(val),
+                f_num,
+                PLAY_RESULT_COLORS["not_clear"],
+                shadow=PLAY_RESULT_COLORS[res_key],
+                offset=(1, 1),
+                anchor="mm",
+            )
+
+    sep_y = rows_top + 3 * row_h + 2 * row_gap + s(20)
+    _v2_draw_alpha_line(img, (x0, sep_y), (x0 + table_w, sep_y), ink["hairline_dark"], width=1)
+    _v2_draw_alpha_line(img, (x0, sep_y + 1), (x0 + table_w, sep_y + 1), ink["hairline"], width=1)
+
+    foot_cy = sep_y + (m2_y + m2_h - sep_y) // 2
+    rib_h = s(28)
+    _v2_draw_pjsk_ribbon(
+        img, x=_V2_MID_X, y=foot_cy - rib_h // 2, w_top=s(124), h=rib_h, slant=s(12),
+        text="协力实绩", font=get_font(DEFAULT_BOLD_FONT, s(14)), text_x=x0 + s(2), text_color=_V2_SLATE_TEXT,
+        fill=ink["soft_box"], outline=ink["soft_box_edge"],
+    )
+
+    f_val = get_font(DEFAULT_BOLD_FONT, s(25))
+    f_u = get_font(DEFAULT_FONT, s(14))
+    f_badge = get_font(DEFAULT_BOLD_FONT, s(14))
+    rx = x0 + table_w
+    pill_h = s(28)
+    pill_r = pill_h // 2
+
+    # 默认团体背景采用高模糊与高不透明度毛玻璃，使用 118.0 保持全卡深色字统一；自定义底图局部纹理复杂，保留 138.0 保障小字对比度。
+    region_dark_thr = 138.0 if use_custom_bg else 118.0
+    coop_dark = _v2_is_dark_region(img, (_V2_MID_X + s(170), sep_y, x0 + table_w, m2_y + m2_h), threshold=region_dark_thr)
+    coop_val_col = (248, 250, 255, 255) if coop_dark else _V2_SLATE_TEXT
+    coop_unit_col = (218, 226, 240, 255) if coop_dark else ink["muted"]
+    coop_sh = (8, 12, 24, 175) if coop_dark else None
+    coop_halo = (not coop_dark) and ink["use_halo"]
+
+    ss_s = str(stats["super_star"])
+    uw = get_text_width(f_u, "次")
+    vw = get_text_width(f_val, ss_s)
+    _v2_draw_crisp_text(img, (rx, foot_cy + s(2)), "次", f_u, coop_unit_col, halo=coop_halo, anchor="rm", shadow=coop_sh, shadow_offset=(1, 1))
+    rx -= uw + s(4)
+    _v2_draw_crisp_text(img, (rx, foot_cy - 1), ss_s, f_val, coop_val_col, halo=coop_halo, anchor="rm", shadow=coop_sh, shadow_offset=(1, 2))
+    rx -= vw + s(10)
+
+    ss_txt = "SUPER STAR"
+    star_sz = s(19)
+    ss_pw = s(7) + star_sz + s(6) + get_text_width(f_badge, ss_txt) + s(11)
+    ss_px0 = int(round(rx - ss_pw))
+    _v2_draw_rounded_fill(img, (ss_px0, foot_cy - pill_h // 2, int(round(rx)), foot_cy + pill_h // 2), radius=pill_r, fill=(230, 243, 255, 200))
+    star_ic = ctx.static_imgs.get("icon_superstar.png").resize((star_sz, star_sz), Image.Resampling.LANCZOS).convert("RGBA")
+    img.alpha_composite(star_ic, (ss_px0 + s(7), foot_cy - star_sz // 2))
+    _v2_draw_crisp_text(img, (ss_px0 + s(7) + star_sz + s(6), foot_cy), ss_txt, f_badge, (62, 82, 142, 255), halo=False, anchor="lm")
+    rx = ss_px0 - s(24)
+
+    mvp_s = str(stats["mvp"])
+    vw2 = get_text_width(f_val, mvp_s)
+    _v2_draw_crisp_text(img, (rx, foot_cy + s(2)), "次", f_u, coop_unit_col, halo=coop_halo, anchor="rm", shadow=coop_sh, shadow_offset=(1, 1))
+    rx -= uw + s(4)
+    _v2_draw_crisp_text(img, (rx, foot_cy - 1), mvp_s, f_val, coop_val_col, halo=coop_halo, anchor="rm", shadow=coop_sh, shadow_offset=(1, 2))
+    rx -= vw2 + s(10)
+
+    mvp_txt = "MVP"
+    mvp_tw = get_text_width(f_badge, mvp_txt)
+    circ_r = s(11)
+    circ_d = circ_r * 2
+    mvp_pw = s(4) + circ_d + s(9) + mvp_tw + s(11)
+    mvp_px0 = int(round(rx - mvp_pw))
+    _v2_draw_rounded_fill(img, (mvp_px0, foot_cy - pill_h // 2, int(round(rx)), foot_cy + pill_h // 2), radius=pill_r, fill=(255, 241, 200, 210))
+    _v2_draw_rounded_fill(img, (mvp_px0 + s(4), foot_cy - circ_r, mvp_px0 + s(4) + circ_d, foot_cy + circ_r), radius=circ_r, fill=(236, 178, 48, 242))
+    tr_sz = s(14)
+    tr_ic = ctx.static_imgs.get("icon_mvp.png").resize((tr_sz, tr_sz), Image.Resampling.LANCZOS).convert("RGBA")
+    img.alpha_composite(tr_ic, (mvp_px0 + s(4) + (circ_d - tr_sz) // 2, foot_cy - tr_sz // 2))
+    _v2_draw_crisp_text(img, (round((mvp_px0 + s(4) + circ_d + rx) / 2), foot_cy), mvp_txt, f_badge, (154, 94, 12, 255), halo=False, anchor="mm")
+
+    # 4) 中列底：当前组合卡 + 综合力胶囊 + 无白线无缝构成条
+    dx0, dy0 = _V2_MID_X + s(20), m3_y + s(20)
+    dw_in = _V2_MID_W - s(40)
+    if hide_deck_name:
+        deck_id = stats.get("deck_id")
+        deck_title = f"队伍{deck_id}" if deck_id is not None else "当前队伍"
+    else:
+        deck_title = stats["deck_name"] or "当前组合"
+
+    title_right_limit = dx0 + dw_in
+    if not hide_power and stats["total_power"] > 0:
+        f_tp_lbl, f_tp_val = get_font(DEFAULT_FONT, s(14)), get_font(DEFAULT_BOLD_FONT, s(19))
+        tp_val = f"{stats['total_power']:,}"
+        tp_pw = int(round(s(14) + get_text_width(f_tp_lbl, "综合力") + s(8) + get_text_width(f_tp_val, tp_val) + s(14)))
+        tp_x = dx0 + dw_in - tp_pw
+        title_right_limit = tp_x - s(16)
+        _v2_draw_rounded_fill(img, (tp_x, dy0 - 1, dx0 + dw_in, dy0 + s(29)), radius=s(8), fill=ink["soft_box"], outline=ink["soft_box_edge"], width=1)
+        _v2_draw_crisp_text(img, (tp_x + s(14), dy0 + s(14)), "综合力", f_tp_lbl, ink["secondary"], halo=False, anchor="lm")
+        _v2_draw_crisp_text(img, (dx0 + dw_in - s(14), dy0 + s(14)), tp_val, f_tp_val, _V2_SLATE_TEXT, halo=False, anchor="rm")
+
+    f_deck = get_font(DEFAULT_BOLD_FONT, s(19))
+    max_title_w = max(s(80), title_right_limit - dx0)
+    if get_text_width(f_deck, deck_title) > max_title_w:
+        trimmed = deck_title
+        while trimmed and get_text_width(f_deck, trimmed + "…") > max_title_w:
+            trimmed = trimmed[:-1]
+        deck_title = (trimmed + "…") if trimmed else deck_title[:1]
+
+    deck_title_dark = _v2_is_dark_region(img, (dx0, dy0, dx0 + s(260), dy0 + s(32)), threshold=region_dark_thr)
+    _v2_draw_crisp_text(
+        img,
+        (dx0, dy0 + s(14)),
+        deck_title,
+        f_deck,
+        (236, 241, 250, 245) if deck_title_dark else ink["primary"],
+        halo=(not deck_title_dark) and ink["use_halo"],
+        anchor="lm",
+        shadow=(8, 12, 24, 82) if deck_title_dark else None,
+        shadow_offset=(0, 1),
+    )
+
+    csz = s(122)
+    cgap = (dw_in - csz * 5) // 4
+    total_cw = csz * 5 + cgap * 4
+    cx_start = dx0 + (dw_in - total_cw) // 2
+    cy0 = dy0 + s(46)
+    for i, cimg in enumerate(deck_card_imgs[:5]):
+        _v2_composite_shadow_box(img, cimg.resize((csz, csz), Image.Resampling.LANCZOS), (cx_start + i * (csz + cgap), cy0), radius=s(5), offset=(0, s(3)), alpha=105)
+
+    tp_show = [x for x in stats["tp_parts"] if x[1] > 0]
+    if hide_power:
+        hint_top = cy0 + csz + s(8)
+        hint_bot = m3_y + m3_h - s(8)
+        hint_cy = (hint_top + hint_bot) // 2
+        hint_dark = _v2_is_dark_region(img, (dx0, hint_top, dx0 + dw_in, hint_bot), threshold=region_dark_thr)
+        _v2_draw_crisp_text(
+            img,
+            (dx0 + dw_in // 2, hint_cy),
+            "综合力构成已隐藏",
+            get_font(DEFAULT_FONT, s(14)),
+            (226, 234, 248, 220) if hint_dark else (92, 102, 122, 220),
+            halo=False,
+            anchor="mm",
+            shadow=(8, 12, 24, 110) if hint_dark else None,
+            shadow_offset=(0, 1),
+        )
+    elif tp_show:
+        by0 = cy0 + csz + s(20)
+        bar_h = s(10)
+        leg_dark = _v2_is_dark_region(img, (dx0, by0 - s(2), dx0 + dw_in, m3_y + m3_h - s(8)), threshold=region_dark_thr)
+        _v2_draw_segmented_smooth_bar(
+            img,
+            (dx0, by0, dx0 + dw_in, by0 + bar_h),
+            radius=bar_h // 2,
+            segments=[(v, c) for _, v, c in tp_show],
+            track_fill=(220, 232, 252, 62) if leg_dark else ink["bar_track"],
+        )
+        f_leg = get_font(DEFAULT_BOLD_FONT, s(13))
+        sw_sz = s(10)
+        leg_items = [(lbl, f"{lbl} {val:,}", col, sw_sz + s(6) + get_text_width(f_leg, f"{lbl} {val:,}")) for lbl, val, col in tp_show]
+        gap_leg = (dw_in - sum(x[3] for x in leg_items)) / max(1, len(leg_items) - 1) if len(leg_items) > 1 else 0
+        leg_col = (255, 255, 255, 255) if leg_dark else (36, 44, 60, 255)
+        leg_sh = (8, 12, 24, 115) if leg_dark else ((255, 255, 255, 85) if use_custom_bg else None)
+        sw_outline = (255, 255, 255, 165) if leg_dark else None
+        row_cy = by0 + bar_h + s(21)
+        lx = float(dx0)
+        for lbl, txt, col, item_w in leg_items:
+            ix = round(lx)
+            dot_col = _V2_LIFTED_TP_DOT_COLORS.get(lbl, col) if leg_dark else col
+            _v2_draw_rounded_fill(img, (ix, row_cy - sw_sz // 2, ix + sw_sz, row_cy + sw_sz - sw_sz // 2), radius=s(3), fill=dot_col, outline=sw_outline, width=1)
+            _v2_draw_crisp_text(img, (ix + sw_sz + s(6), row_cy), txt, f_leg, leg_col, halo=False, anchor="lm", shadow=leg_sh, shadow_offset=(0, 1))
+            lx += item_w + gap_leg
+
+    # 5) 右列顶：CHALLENGE LIVE（无圆形遮罩，SD 贴纸垂直居中）
+    if chal_sticker is not None:
+        st_src = chal_sticker.convert("RGBA")
+        bbox = st_src.getbbox()
+        if bbox:
+            st_src = st_src.crop(bbox)
+        sc = min(s(94) / max(1, st_src.width), min(r1_h - s(38), s(130)) / max(1, st_src.height))
+        sw, sh = max(1, round(st_src.width * sc)), max(1, round(st_src.height * sc))
+        st_im = st_src.resize((sw, sh), Image.Resampling.LANCZOS)
+        layer = Image.new("RGBA", (_V2_FAR_W, r1_h), (0, 0, 0, 0))
+        sx = max(s(10), s(64) - sw // 2)
+        sy = (r1_h - sh) // 2
+        _v2_composite_shadow_box(layer, st_im, (sx, sy), radius=s(3), offset=(0, s(2)), alpha=45)
+        card_mask = Image.new("L", (_V2_FAR_W, r1_h), 0)
+        ImageDraw.Draw(card_mask).rounded_rectangle((0, 0, _V2_FAR_W - 1, r1_h - 1), radius=s(15), fill=255)
+        layer.putalpha(Image.composite(layer.getchannel("A"), Image.new("L", (_V2_FAR_W, r1_h), 0), card_mask))
+        img.alpha_composite(layer, (_V2_FAR_X, r1_y))
+
+    crx = _V2_FAR_X + s(132)
+    crw = _V2_FAR_X + _V2_FAR_W - crx - s(18)
+    cry = r1_y + s(25)
+    ch_tag_w, ch_tag_h = s(136), s(25)
+    _v2_draw_rounded_fill(img, (crx, cry, crx + ch_tag_w, cry + ch_tag_h), radius=s(6), fill=_V2_SLATE)
+    ImageDraw.Draw(img).text((crx + ch_tag_w // 2, cry + ch_tag_h // 2), "CHALLENGE LIVE", font=get_font(DEFAULT_BOLD_FONT, s(12)), fill=WHITE, anchor="mm")
+
+    st_w, st_lbl_w = s(100), s(54)
+    st_x = crx + crw - st_w
+    _v2_draw_rounded_fill(img, (st_x, cry, crx + crw, cry + ch_tag_h), radius=s(6), fill=ink["soft_box"], outline=ink["soft_box_edge"], width=1)
+    _v2_draw_rounded_fill(img, (st_x, cry, st_x + st_lbl_w, cry + ch_tag_h), radius=s(6), fill=_V2_SLATE)
+    ImageDraw.Draw(img).text((st_x + st_lbl_w // 2, cry + ch_tag_h // 2), "STAGE", font=get_font(DEFAULT_BOLD_FONT, s(11)), fill=WHITE, anchor="mm")
+    ImageDraw.Draw(img).text((st_x + st_lbl_w + (st_w - st_lbl_w) // 2, cry + ch_tag_h // 2), str(stats["chal_rank"]), font=get_font(DEFAULT_BOLD_FONT, s(16)), fill=_V2_SLATE_TEXT, anchor="mm")
+
+    sbox_y, sbox_h = cry + s(38), s(58)
+    _v2_draw_rounded_fill(img, (crx, sbox_y, crx + crw, sbox_y + sbox_h), radius=s(9), fill=ink["soft_box"], outline=ink["soft_box_edge"], width=1)
+    _v2_draw_crisp_text(img, (crx + s(12), sbox_y + sbox_h // 2), "HIGH SCORE", get_font(DEFAULT_BOLD_FONT, s(14)), ink["secondary"], halo=False, anchor="lm")
+    _v2_draw_crisp_text(img, (crx + crw - s(14), sbox_y + sbox_h // 2), f"{stats['chal_score']:,}", get_font(DEFAULT_BOLD_FONT, s(28)), _V2_SLATE_TEXT, halo=False, anchor="rm")
+
+    gy, gh = sbox_y + sbox_h + s(15), s(8)
+    ratio = min(1.0, stats["chal_score"] / 3_000_000)
+    chal_scale_dark = _v2_is_dark_region(img, (crx, gy - s(2), crx + crw, gy + s(26)), threshold=region_dark_thr)
+    _v2_draw_rounded_fill(img, (crx, gy, crx + crw, gy + gh), radius=gh // 2, fill=(220, 232, 252, 58) if chal_scale_dark else ink["bar_track"])
+    if stats["chal_score"] > 0:
+        fill_w = max(s(8), round((crw - 2) * ratio))
+        _v2_draw_gradient_bar(img, (crx + 1, gy + 1, crx + 1 + fill_w, gy + gh - 1), radius=max(1, gh // 2 - 1), c1=_V2_TEAL, c2=_V2_TEAL_LIGHT)
+    chal_lbl_col = (228, 236, 250, 255) if chal_scale_dark else ink["muted"]
+    chal_lbl_sh = (8, 12, 24, 165) if chal_scale_dark else None
+    chal_lbl_halo = (not chal_scale_dark) and ink["use_halo"]
+    for frac, lbl, anc in [(0.0, "0", "la"), (1 / 3, "1M", "ma"), (2 / 3, "2M", "ma"), (1.0, "3M", "ra")]:
+        _v2_draw_crisp_text(img, (crx + round(crw * frac), gy + s(12)), lbl, get_font(DEFAULT_FONT, s(11)), chal_lbl_col, halo=chal_lbl_halo, anchor=anc, shadow=chal_lbl_sh, shadow_offset=(1, 1))
+
+    # 6) 右列底：CHARACTER RANK（斜切白缎带 + 右沿齐平暖金胶囊 + 轻盈最高高亮）
+    gw, gh_ic, hgap = s(95), s(48), s(8)
+    grid_w = gw * 4 + hgap * 3
+    cr_x0 = _V2_FAR_X + (_V2_FAR_W - grid_w) // 2
+    vis_left = cr_x0 + s(4)
+    vis_right = cr_x0 + grid_w - s(3)
+    hy = r2_y + s(18)
+
+    _v2_draw_pjsk_ribbon(
+        img, x=_V2_FAR_X, y=hy, w_top=s(182), h=rib_h, slant=s(13),
+        text="CHARACTER RANK", font=get_font(DEFAULT_BOLD_FONT, s(13)), text_x=vis_left, text_color=_V2_SLATE_TEXT,
+        fill=ink["soft_box"], outline=ink["soft_box_edge"],
+    )
+
+    top_txt = f"最高 Lv.{stats['top_rank']}"
+    f_top = get_font(DEFAULT_BOLD_FONT, s(12))
+    tw = int(round(get_text_width(f_top, top_txt))) + s(22)
+    top_pill_pad = s(2)
+    top_pill_r = (rib_h - top_pill_pad * 2) // 2
+    _v2_draw_gradient_bar(img, (vis_right - tw, hy + top_pill_pad, vis_right, hy + rib_h - top_pill_pad), radius=top_pill_r, c1=(255, 244, 198, 240), c2=(250, 212, 112, 240))
+    _v2_draw_rounded_fill(img, (vis_right - tw, hy + top_pill_pad, vis_right, hy + rib_h - top_pill_pad), radius=top_pill_r, fill=(0, 0, 0, 0), outline=(226, 166, 42, 165), width=1)
+    ImageDraw.Draw(img).text((vis_right - tw // 2, hy + rib_h // 2), top_txt, font=f_top, fill=(138, 76, 8, 255), anchor="mm")
+
+    f_rk = get_font(DEFAULT_FONT, s(20))
+    f_rk_top = get_font(DEFAULT_BOLD_FONT, s(22))
+
+    def _place_cr_badge(ch: str, bx_i: int, by_i: int):
+        rk = stats["ranks"][ch]
+        is_top = ch == stats["top_chara"] and stats["top_rank"] > 0
+        if is_top:
+            ic_raw = ctx.static_imgs.get(f"chara_rank_icon/{ch}.png").convert("RGBA")
+            top_im, gpad = _v2_make_top_cr_badge(ic_raw, gw, gh_ic)
+            img.alpha_composite(top_im, (bx_i - gpad, by_i - gpad))
+        else:
+            img.alpha_composite(_v2_get_resized_cr_icon(ctx, ch, gw, gh_ic), (bx_i, by_i))
+        col = (128, 62, 4, 255) if is_top else (42, 46, 58, 255)
+        ImageDraw.Draw(img).text((bx_i + round(gw * 0.67), by_i + gh_ic // 2), str(rk), font=f_rk_top if is_top else f_rk, fill=col, anchor="mm")
+
+    cur_cr_y = r2_y + s(60)
+    vs_row_gap = s(10)
+    for idx, ch in enumerate(_V2_UNITS_SPEC[0][1]):
+        r_i, c_i = divmod(idx, 3)
+        _place_cr_badge(ch, cr_x0 + c_i * (gw + hgap), cur_cr_y + r_i * (gh_ic + vs_row_gap))
+
+    tot_x0 = cr_x0 + 3 * (gw + hgap) + s(4)
+    tot_x1 = vis_right
+    tot_y = cur_cr_y + s(6)
+    tot_h = gh_ic * 2 + vs_row_gap - s(12)
+    _v2_draw_rounded_fill(img, (tot_x0, tot_y, tot_x1, tot_y + tot_h), radius=s(12), fill=ink["soft_box"], outline=ink["soft_box_edge"], width=1)
+    total_cr = sum(stats["ranks"].values())
+    tot_cx = (tot_x0 + tot_x1) // 2
+    _v2_draw_crisp_text(img, (tot_cx, tot_y + s(19)), "TOTAL CR", get_font(DEFAULT_BOLD_FONT, s(10)), ink["muted"], halo=False, anchor="mm")
+    _v2_draw_crisp_text(img, (tot_cx, tot_y + s(48)), f"{total_cr:,}", get_font(DEFAULT_BOLD_FONT, s(22)), _V2_SLATE_TEXT, halo=False, anchor="mm")
+    _v2_draw_crisp_text(img, (tot_cx, tot_y + s(75)), f"AVG {total_cr / 26:.1f}", get_font(DEFAULT_FONT, s(11)), ink["secondary"], halo=False, anchor="mm")
+
+    cr_sep_y = cur_cr_y + gh_ic * 2 + vs_row_gap + s(22)
+    _v2_draw_alpha_line(img, (vis_left, cr_sep_y), (vis_right, cr_sep_y), ink["hairline_dark"], width=1)
+    _v2_draw_alpha_line(img, (vis_left, cr_sep_y + 1), (vis_right, cr_sep_y + 1), ink["hairline"], width=1)
+
+    u_start = cr_sep_y + s(24)
+    avail_h = (r2_y + r2_h - s(24)) - u_start
+    row_step = (avail_h - gh_ic) // 4
+    for ui, (_, members) in enumerate(_V2_UNITS_SPEC[1:]):
+        ry = u_start + ui * row_step
+        for mi, ch in enumerate(members):
+            _place_cr_badge(ch, cr_x0 + mi * (gw + hgap), ry)
+
+    _v2_draw_shadow_text(img, (s(1572), s(880)), watermark, get_font(DEFAULT_FONT, s(13)), (255, 255, 255, 235), shadow=(40, 44, 54, 210), offset=(1, 1), anchor="rm")
+    return img
+
+
+async def _compose_profile_image_v2(
+    ctx: SekaiHandlerContext,
+    basic_profile: dict,
+    bg_settings: ProfileBgSettings,
+    detail_profile: Optional[dict],
+    avatar_info: PlayerAvatarInfo,
+    pcards: List[dict],
+) -> Image.Image:
+    """绘制新版固定 16:9（2000×1125）个人信息卡片。"""
+    uid = str(basic_profile["user"]["userId"])
+    stats = _v2_extract_stats(basic_profile)
+    use_custom_bg = bg_settings.image is not None
+
+    # 并发加载头衔、主队卡牌、WL 竖卡框和挑战 Live 贴纸。
+    honors = basic_profile.get("userProfileHonors") or []
+
+    async def _safe_honor(h: Optional[dict], is_main: bool):
+        if not h:
+            return None
+        try:
+            return await compose_full_honor_image(ctx, h, is_main, basic_profile)
+        except Exception:
+            logger.print_exc("合成头衔图片失败")
+            return None
+
+    card_ids = [pcard["cardId"] for pcard in pcards if pcard]
+    cards = await ctx.md.cards.collect_by_ids(card_ids)
+    leader_card = cards[0] if cards else None
+    leader_after = bool(pcards[0]["after_training"]) if pcards and pcards[0] else False
+
+    deck_task = batch_gather(*[
+        get_card_full_thumbnail(ctx, card, pcard=pcard, high_res=True)
+        for card, pcard in zip(cards, pcards)
+        if card and pcard
+    ])
+    honors_task = batch_gather(
+        _safe_honor(find_by(honors, "seq", 1), True),
+        _safe_honor(find_by(honors, "seq", 2), False),
+        _safe_honor(find_by(honors, "seq", 3), False),
+    )
+    frame_task = _load_v2_vertical_frame(ctx, uid, detail_profile, avatar_info.cid)
+    chal_task = _load_v2_challenge_sticker(ctx, stats["chal_cid"])
+
+    deck_card_imgs, honor_raws, (frame_native, dyb_native), chal_sticker = await batch_gather(
+        deck_task, honors_task, frame_task, chal_task
+    )
+    honor_imgs = [im for im in honor_raws if im is not None]
+    leader_portrait = await _load_v2_leader_portrait(
+        ctx, leader_card, leader_after, deck_card_imgs[0] if deck_card_imgs else None
+    )
+
+    if use_custom_bg:
+        fitted_bg = ImageOps.fit(
+            bg_settings.image.convert("RGB"), (_V2_CANVAS_W, _V2_CANVAS_H), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5)
+        )
+    else:
+        fitted_bg = _v2_get_fitted_unit_bg(avatar_info.unit)
+
+    gap_y = _v2_s(16)
+    m1_y, m1_h = _V2_RIGHT_Y, _v2_s(180)
+    m2_y, m2_h = m1_y + m1_h + gap_y, _v2_s(322)
+    m3_y, m3_h = m2_y + m2_h + gap_y, _V2_RIGHT_Y + _V2_RIGHT_H - (m2_y + m2_h + gap_y)
+    r1_y, r1_h = _V2_RIGHT_Y, _v2_s(180)
+    r2_y, r2_h = r1_y + r1_h + gap_y, _V2_RIGHT_Y + _V2_RIGHT_H - (r1_y + r1_h + gap_y)
+    glass_blur = max(1, round(bg_settings.blur * _V2_SCALE)) if bg_settings.blur > 0 else 0
+    glass_radius = _v2_s(15)
+
+    p = Painter(size=(_V2_CANVAS_W, _V2_CANVAS_H))
+    p.paste(fitted_bg, (0, 0), (_V2_CANVAS_W, _V2_CANVAS_H))
+    for box_pos, box_sz in [
+        ((_V2_MID_X, m1_y), (_V2_MID_W, m1_h)),
+        ((_V2_MID_X, m2_y), (_V2_MID_W, m2_h)),
+        ((_V2_MID_X, m3_y), (_V2_MID_W, m3_h)),
+        ((_V2_FAR_X, r1_y), (_V2_FAR_W, r1_h)),
+        ((_V2_FAR_X, r2_y), (_V2_FAR_W, r2_h)),
+    ]:
+        p.blurglass_roundrect(box_pos, box_sz, (255, 255, 255, bg_settings.alpha), radius=glass_radius, blur=glass_blur)
+    glass_canvas = await p.get()
+
+    uid_display = f"{ctx.region.upper()}: {process_hide_uid(ctx, basic_profile['user']['userId'], keep=6)}"
+    update_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    wm_body = get_redesigned_watermark()
+    watermark = f"DT: {update_time}  {wm_body}"
+    if use_custom_bg:
+        watermark += "  This background is user-uploaded."
+    target_qid = _resolve_profile_target_qid(ctx)
+    hide_deck_name = is_user_hide_deck_name(ctx, target_qid)
+    hide_power = is_user_hide_power(ctx, target_qid)
+
+    return await run_in_pool(
+        _v2_draw_foreground,
+        glass_canvas,
+        ctx,
+        basic_profile,
+        stats,
+        avatar_info.unit,
+        use_custom_bg,
+        leader_portrait,
+        frame_native,
+        dyb_native,
+        honor_imgs,
+        deck_card_imgs,
+        chal_sticker,
+        uid_display,
+        watermark,
+        hide_deck_name,
+        hide_power,
+    )
+
+
+async def compose_profile_image(
+    ctx: SekaiHandlerContext,
+    basic_profile: dict,
+    vertical: bool = None,
+    legacy: bool = None,
+) -> Image.Image:
+    """按玩家偏好或本次指令参数绘制新版 16:9、旧版横屏或竖版个人信息图片。"""
     bg_settings = await get_profile_bg_settings(ctx)
     detail_profile, _ = await get_detailed_profile(
         ctx, ctx.user_id, raise_exc=False, ignore_hide=True, 
@@ -1854,6 +3202,22 @@ async def compose_profile_image(ctx: SekaiHandlerContext, basic_profile: dict, v
     for pcard in pcards:
         pcard['after_training'] = pcard['defaultImage'] == "special_training" and pcard['specialTrainingStatus'] == "done"
     avatar_info = await get_player_avatar_info_by_basic_profile(ctx, basic_profile)
+
+    if vertical is True:
+        use_vertical, use_legacy = True, False
+    elif legacy is True:
+        use_vertical, use_legacy = False, True
+    elif vertical is False:
+        use_vertical, use_legacy = False, bool(legacy) if legacy is not None else False
+    elif legacy is False:
+        use_vertical, use_legacy = False, False
+    else:
+        use_vertical, use_legacy = bg_settings.vertical, bg_settings.legacy
+
+    if not use_vertical and not use_legacy:
+        return await _compose_profile_image_v2(ctx, basic_profile, bg_settings, detail_profile, avatar_info, pcards)
+
+    vertical = use_vertical
 
     bg = ImageBg(bg_settings.image, blur=False, fade=0) if bg_settings.image else random_unit_bg(avatar_info.unit)
     ui_bg = roundrect_bg(fill=(255, 255, 255, bg_settings.alpha), blurglass=True, blurglass_kwargs={'blur': bg_settings.blur})
@@ -1886,6 +3250,15 @@ async def compose_profile_image(ctx: SekaiHandlerContext, basic_profile: dict, v
             for i in range(len(card_imgs)):
                 ImageBox(card_imgs[i], size=(90, 90), image_size_mode='fill', shadow=True)
 
+    # 按背景与毛玻璃透明度估算卡片底面亮度，用于原版复用 Unity 富文本时的默认深浅字色匹配。
+    _bg_sample = bg.img.convert("RGB").resize((16, 16), Image.Resampling.BILINEAR)
+    _px = list(_bg_sample.getdata())
+    _bg_lum = sum(0.299 * r + 0.587 * g + 0.114 * b for r, g, b in _px) / max(1, len(_px))
+    _eff_lum = _bg_lum * (1.0 - bg_settings.alpha / 255.0) + 255.0 * (bg_settings.alpha / 255.0)
+    legacy_light_glass = _eff_lum >= 128.0
+    legacy_text_color = (30, 34, 46, 255) if legacy_light_glass else (255, 255, 255, 255)
+    legacy_name_shadow = (255, 255, 255, 130) if legacy_light_glass else (0, 0, 0, 175)
+
     # 个人信息部分
     async def draw_info(vertical: bool): 
         with VSplit().set_bg(ui_bg).set_content_align('c').set_item_align('c').set_sep(32).set_padding((32, 35)) as ret:
@@ -1896,10 +3269,18 @@ async def compose_profile_image(ctx: SekaiHandlerContext, basic_profile: dict, v
 
                 with VSplit().set_content_align('c').set_item_align('l').set_sep(16):
                     game_data = basic_profile['user']
-                    colored_text_box(
-                        truncate(game_data['name'], 64),
-                        TextStyle(font=DEFAULT_BOLD_FONT, size=32, color=ADAPTIVE_WB, use_shadow=True, shadow_offset=2),
+                    raw_name = truncate(game_data['name'], 64)
+                    name_img, name_w, name_h = render_unity_richtext_single_line_image(
+                        raw_name,
+                        base_size=32,
+                        max_w=280,
+                        default_color=legacy_text_color,
+                        default_bold=True,
+                        on_light_glass=legacy_light_glass,
+                        force_shadow=legacy_name_shadow,
+                        scale=1.5,
                     )
+                    ImageBox(name_img, size=(name_w, name_h))
                     TextBox(f"{ctx.region.upper()}: {process_hide_uid(ctx, game_data['userId'], keep=6)}", TextStyle(font=DEFAULT_FONT, size=20, color=ADAPTIVE_WB))
                     with Frame():
                         ImageBox(ctx.static_imgs.get("lv_rank_bg.png"), size=(180, None))
@@ -1917,11 +3298,19 @@ async def compose_profile_image(ctx: SekaiHandlerContext, basic_profile: dict, v
                 x_icon = ctx.static_imgs.get("x_icon.png").resize((24, 24)).convert('RGBA')
                 ImageBox(x_icon, image_size_mode='original').set_offset((16, 0))
 
-            # 留言
-            user_word = basic_profile['userProfile'].get('word', '')
-            user_word = re.sub(r'<#.*?>', '', user_word)
-            user_word_box = TextBox(user_word, TextStyle(font=DEFAULT_FONT, size=20, color=ADAPTIVE_WB), line_count=3)
-            user_word_box.set_wrap(True).set_bg(ui_bg).set_line_sep(2).set_padding((18, 16)).set_w(450)
+            # 留言（复用 Unity 富文本渲染，兼容色码/字号/粗斜体并静默清洗未知标签）
+            user_word = basic_profile['userProfile'].get('word', '') or ''
+            word_img, word_w, word_h = render_unity_richtext_multiline_image(
+                user_word,
+                box_w=414,
+                box_h=88,
+                base_size=20,
+                default_color=legacy_text_color,
+                on_light_glass=legacy_light_glass,
+                scale=1.5,
+            )
+            with Frame().set_bg(ui_bg).set_padding((18, 16)).set_w(450).set_content_align('lt'):
+                ImageBox(word_img, size=(word_w, word_h))
 
             # 头衔（横版）
             if not vertical:
@@ -1996,7 +3385,7 @@ async def compose_profile_image(ctx: SekaiHandlerContext, basic_profile: dict, v
                     stage_rank = max([stage['rank'] for stage in stages])
                     
                     with VSplit().set_content_align('c').set_item_align('c').set_padding((32, 64)).set_sep(12):
-                        t = TextBox(f"CHANLLENGE LIVE", TextStyle(font=DEFAULT_FONT, size=18, color=(50, 50, 50, 255)))
+                        t = TextBox(f"CHALLENGE LIVE", TextStyle(font=DEFAULT_FONT, size=18, color=(50, 50, 50, 255)))
                         t.set_bg(roundrect_bg(radius=6)).set_padding((10, 7))
                         with Frame():
                             chara_img = ctx.static_imgs.get(f'chara_rank_icon/{get_character_first_nickname(cid)}.png')
@@ -2053,6 +3442,7 @@ async def set_profile_bg_settings(
     blur: Optional[int] = None,
     alpha: Optional[int] = None,
     vertical: Optional[bool] = None,
+    legacy: Optional[bool] = None,
     force: bool = False
 ):
     uid = await get_uid_and_check_verified(ctx, force)
@@ -2100,6 +3490,9 @@ async def set_profile_bg_settings(
     if vertical is not None:
         settings.setdefault(uid, {})['vertical'] = vertical
 
+    if legacy is not None:
+        settings.setdefault(uid, {})['legacy'] = legacy
+
     profile_bg_settings_db.set(region, settings)
 
 async def get_profile_bg_settings(ctx: SekaiHandlerContext) -> ProfileBgSettings:
@@ -2110,8 +3503,14 @@ async def get_profile_bg_settings(ctx: SekaiHandlerContext) -> ProfileBgSettings
         image = open_image(PROFILE_BG_IMAGE_PATH.format(region=region, uid=uid))
     except:
         image = None
-    settings = profile_bg_settings_db.get(region, {}).get(uid, {})
-    ret = ProfileBgSettings(image=image, **settings)
+    raw_settings = profile_bg_settings_db.get(region, {}).get(uid, {})
+    ret = ProfileBgSettings(
+        image=image,
+        blur=raw_settings.get('blur'),
+        alpha=raw_settings.get('alpha'),
+        vertical=bool(raw_settings.get('vertical', False)),
+        legacy=bool(raw_settings.get('legacy', False)),
+    )
     if ret.alpha is None:
         ret.alpha = WIDGET_BG_COLOR_CFG.get()[3]
     if ret.blur is None:
@@ -3184,6 +4583,74 @@ async def _(ctx: SekaiHandlerContext):
     return await ctx.asend_reply_msg(f"已展示{get_region_name(ctx.region)}ID信息")
 
 
+# 隐藏个人信息队伍名称
+pjsk_hide_deck_name = SekaiCmdHandler([
+    "/pjsk hide deck name",
+    "/pjsk隐藏队名", "/隐藏队名",
+])
+pjsk_hide_deck_name.check_cdrate(cd).check_wblist(gbl)
+@pjsk_hide_deck_name.handle()
+async def _(ctx: SekaiHandlerContext):
+    lst = profile_db.get("hide_deck_name_list", {})
+    if ctx.region not in lst:
+        lst[ctx.region] = []
+    if ctx.user_id not in lst[ctx.region]:
+        lst[ctx.region].append(ctx.user_id)
+    profile_db.set("hide_deck_name_list", lst)
+    return await ctx.asend_reply_msg(f"已隐藏{get_region_name(ctx.region)}个人信息队伍名称")
+
+
+# 显示个人信息队伍名称
+pjsk_show_deck_name = SekaiCmdHandler([
+    "/pjsk show deck name",
+    "/pjsk显示队名", "/pjsk展示队名", "/显示队名", "/展示队名",
+])
+pjsk_show_deck_name.check_cdrate(cd).check_wblist(gbl)
+@pjsk_show_deck_name.handle()
+async def _(ctx: SekaiHandlerContext):
+    lst = profile_db.get("hide_deck_name_list", {})
+    if ctx.region not in lst:
+        lst[ctx.region] = []
+    if ctx.user_id in lst[ctx.region]:
+        lst[ctx.region].remove(ctx.user_id)
+    profile_db.set("hide_deck_name_list", lst)
+    return await ctx.asend_reply_msg(f"已显示{get_region_name(ctx.region)}个人信息队伍名称")
+
+
+# 隐藏个人信息综合力与构成
+pjsk_hide_power = SekaiCmdHandler([
+    "/pjsk hide power",
+    "/pjsk隐藏综合力", "/隐藏综合力",
+])
+pjsk_hide_power.check_cdrate(cd).check_wblist(gbl)
+@pjsk_hide_power.handle()
+async def _(ctx: SekaiHandlerContext):
+    lst = profile_db.get("hide_power_list", {})
+    if ctx.region not in lst:
+        lst[ctx.region] = []
+    if ctx.user_id not in lst[ctx.region]:
+        lst[ctx.region].append(ctx.user_id)
+    profile_db.set("hide_power_list", lst)
+    return await ctx.asend_reply_msg(f"已隐藏{get_region_name(ctx.region)}个人信息综合力与构成")
+
+
+# 显示个人信息综合力与构成
+pjsk_show_power = SekaiCmdHandler([
+    "/pjsk show power",
+    "/pjsk显示综合力", "/pjsk展示综合力", "/显示综合力", "/展示综合力",
+])
+pjsk_show_power.check_cdrate(cd).check_wblist(gbl)
+@pjsk_show_power.handle()
+async def _(ctx: SekaiHandlerContext):
+    lst = profile_db.get("hide_power_list", {})
+    if ctx.region not in lst:
+        lst[ctx.region] = []
+    if ctx.user_id in lst[ctx.region]:
+        lst[ctx.region].remove(ctx.user_id)
+    profile_db.set("hide_power_list", lst)
+    return await ctx.asend_reply_msg(f"已显示{get_region_name(ctx.region)}个人信息综合力与构成")
+
+
 # 查询单角色角色等级任务总览
 pjsk_character_rank_mission = SekaiCmdHandler([
     "/cr任务", "/角色等级任务",
@@ -3298,24 +4765,13 @@ pjsk_info.check_cdrate(cd).check_wblist(gbl)
 @pjsk_info.handle()
 async def _(ctx: SekaiHandlerContext):
     args = ctx.get_args().strip()
-    vertical = None
-
-    for keyword in PROFILE_HORIZONTAL_KEYWORDS:
-        if keyword in args:
-            vertical = False
-            args = args.replace(keyword, '', 1).strip()
-            break
-    for keyword in PROFILE_VERTICAL_KEYWORDS:
-        if keyword in args:
-            vertical = True
-            args = args.replace(keyword, '', 1).strip()
-            break
+    vertical, legacy, args = _parse_profile_layout_args(args)
 
     uid = await get_player_bind_id(ctx)
     profile = await get_basic_profile(ctx, uid, use_cache=True, use_remote_cache=False)
     logger.info(f"绘制名片 region={ctx.region} uid={uid}")
     return await ctx.asend_reply_msg(await get_image_cq(
-        await compose_profile_image(ctx, profile, vertical=vertical),
+        await compose_profile_image(ctx, profile, vertical=vertical, legacy=legacy),
         low_quality=True, quality=95,
     ))
 
@@ -3784,8 +5240,8 @@ async def _(ctx: SekaiHandlerContext):
 
     uid = await get_uid_and_check_verified(ctx, force)
     HELP = f"""
-调整横屏/竖屏:
-{ctx.original_trigger_cmd} 竖屏
+调整版式(新版默认 / 旧版横屏 / 竖屏):
+{ctx.original_trigger_cmd} 新版 / 旧版 / 竖屏
 调整界面模糊度(0为无模糊):
 {ctx.original_trigger_cmd} 模糊 0~10
 调整界面透明度(0为不透明):
@@ -3797,27 +5253,17 @@ async def _(ctx: SekaiHandlerContext):
         settings = await get_profile_bg_settings(ctx)
         msg = f"当前{get_region_name(ctx.region)}个人信息背景设置:\n"
         msg += f"ID: {process_hide_uid(ctx, uid, keep=6)}\n"
-        msg += f"方向: {'竖屏' if settings.vertical else '横屏'}\n"
+        msg += f"版式: {_format_profile_layout_name(settings.vertical, settings.legacy)}\n"
         msg += f"模糊度: {settings.blur}\n"
         msg += f"透明度: {100 - int(settings.alpha * 100 // 255)}\n"
         msg += f"---\n"
         msg += HELP
         return await ctx.asend_reply_msg(msg.strip())
 
-    vertical, blur, alpha = None, None, None
+    vertical, legacy, blur, alpha = None, None, None, None
     try:
         args = args.replace('度', '').replace('%', '')
-
-        for keyword in PROFILE_HORIZONTAL_KEYWORDS:
-            if keyword in args:
-                vertical = False
-                args = args.replace(keyword, '', 1).strip()
-                break
-        for keyword in PROFILE_VERTICAL_KEYWORDS:
-            if keyword in args:
-                vertical = True
-                args = args.replace(keyword, '', 1).strip()
-                break
+        vertical, legacy, args = _parse_profile_layout_args(args)
 
         if '全模糊' in args:
             blur = 10
@@ -3854,10 +5300,10 @@ async def _(ctx: SekaiHandlerContext):
     if alpha is not None:
         assert_and_reply(0 <= alpha <= 255, "透明度必须在0到100之间")
     
-    await set_profile_bg_settings(ctx, vertical=vertical, blur=blur, alpha=alpha, force=force)
+    await set_profile_bg_settings(ctx, vertical=vertical, legacy=legacy, blur=blur, alpha=alpha, force=force)
     settings = await get_profile_bg_settings(ctx)
 
-    msg = f"当前设置: {'竖屏' if settings.vertical else '横屏'} 透明度{100 - int(settings.alpha * 100 / 255)} 模糊度{settings.blur}\n"
+    msg = f"当前设置: {_format_profile_layout_name(settings.vertical, settings.legacy)} 透明度{100 - int(settings.alpha * 100 / 255)} 模糊度{settings.blur}\n"
 
     try:
         img_cq = await get_image_cq(

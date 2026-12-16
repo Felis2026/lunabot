@@ -990,7 +990,7 @@ async def compose_birthday_watering_image(ctx: SekaiHandlerContext, cid=None, ta
                                 with VSplit().set_sep(4).set_item_align('c'):
                                     ImageBox(picture, size=(128, 128))
                                     TextBox(str(card['id']), _birthday_style(16))
-    add_watermark(canvas)
+    add_watermark(canvas, get_redesigned_watermark())
     return await canvas.get_img()
 
 

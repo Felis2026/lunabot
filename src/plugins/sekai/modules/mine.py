@@ -2100,7 +2100,7 @@ async def compose_mine_overview_image(
                     with HSplit().set_w(MINE_PANEL_WIDTH).set_padding((20, 14)).set_item_align('c').set_content_align('l').set_bg(roundrect_bg()):
                         TextBox(footer_text, _mine_style(18, color=MINE_INK_BODY))
 
-    add_watermark(canvas)
+    add_watermark(canvas, get_redesigned_watermark())
     return await canvas.get_img()
 
 
