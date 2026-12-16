@@ -2544,7 +2544,7 @@ def _v2_draw_foreground(
     leader_portrait: Image.Image,
     frame_native: Optional[Image.Image],
     dyb_native: int,
-    honor_imgs: List[Image.Image],
+    honor_imgs: List[Optional[Image.Image]],
     deck_card_imgs: List[Image.Image],
     chal_sticker: Optional[Image.Image],
     uid_display: str,
@@ -2618,28 +2618,31 @@ def _v2_draw_foreground(
     y_bot = _V2_FRAME_DY_T + base_h - (s(42) if frame_scaled else s(30))
 
     target_mw = round(base_w * 0.84)
-    if honor_imgs:
-        mh_raw = honor_imgs[0]
-        honor_h = round(mh_raw.height * target_mw / mh_raw.width)
-        mh = mh_raw.resize((target_mw, honor_h), Image.Resampling.LANCZOS)
-        main_x0 = cx - mh.width // 2
-        main_x1 = main_x0 + mh.width
-        subs = [h.resize((round(h.width * honor_h / h.height), honor_h), Image.Resampling.LANCZOS) for h in honor_imgs[1:3]]
+    # 头衔按 [主牌, 副牌1, 副牌2] 槽位排版；主牌为空或合成失败时，副牌仍按标准高度绘制，不顶替主牌拉伸。
+    mh_raw = honor_imgs[0] if len(honor_imgs) > 0 else None
+    sub_raws = [im for im in honor_imgs[1:3] if im is not None]
+    if mh_raw is not None or sub_raws:
+        honor_h = round(mh_raw.height * target_mw / mh_raw.width) if mh_raw is not None else round(80 * target_mw / 380)
+        main_x0 = cx - target_mw // 2
+        main_x1 = main_x0 + target_mw
+        subs = [h.resize((round(h.width * honor_h / h.height), honor_h), Image.Resampling.LANCZOS) for h in sub_raws]
         if subs:
             sy_sub = y_bot - honor_h
             if len(subs) == 2:
-                if subs[0].width + subs[1].width + s(10) > mh.width:
-                    sc = (mh.width - s(10)) / (subs[0].width + subs[1].width)
+                if subs[0].width + subs[1].width + s(10) > target_mw:
+                    sc = (target_mw - s(10)) / (subs[0].width + subs[1].width)
                     subs = [s_im.resize((round(s_im.width * sc), round(s_im.height * sc)), Image.Resampling.LANCZOS) for s_im in subs]
                     sy_sub = y_bot - subs[0].height
                 _v2_composite_shadow_box(hero, subs[0], (main_x0, sy_sub), radius=s(3), offset=(0, s(2)), alpha=105)
                 _v2_composite_shadow_box(hero, subs[1], (main_x1 - subs[1].width, sy_sub), radius=s(3), offset=(0, s(2)), alpha=105)
             else:
                 _v2_composite_shadow_box(hero, subs[0], (cx - subs[0].width // 2, sy_sub), radius=s(3), offset=(0, s(2)), alpha=105)
-            y_bot = sy_sub - s(7)
-        sy_main = y_bot - mh.height
-        _v2_composite_shadow_box(hero, mh, (main_x0, sy_main), radius=s(3), offset=(0, s(2)), alpha=105)
-        y_bot = sy_main - s(13)
+            y_bot = sy_sub - (s(7) if mh_raw is not None else s(13))
+        if mh_raw is not None:
+            mh = mh_raw.resize((target_mw, honor_h), Image.Resampling.LANCZOS)
+            sy_main = y_bot - mh.height
+            _v2_composite_shadow_box(hero, mh, (main_x0, sy_main), radius=s(3), offset=(0, s(2)), alpha=105)
+            y_bot = sy_main - s(13)
 
     lv_raw = ctx.static_imgs.get("lv_rank_bg.png").convert("RGBA")
     lv_w = s(158)
@@ -3118,7 +3121,8 @@ async def _compose_profile_image_v2(
     deck_card_imgs, honor_raws, (frame_native, dyb_native), chal_sticker = await batch_gather(
         deck_task, honors_task, frame_task, chal_task
     )
-    honor_imgs = [im for im in honor_raws if im is not None]
+    # 保留固定三槽位，避免主牌为空时副牌前移顶替主牌位。
+    honor_imgs = list(honor_raws)
     leader_portrait = await _load_v2_leader_portrait(
         ctx, leader_card, leader_after, deck_card_imgs[0] if deck_card_imgs else None
     )
