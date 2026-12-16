@@ -176,6 +176,12 @@ def random_unit_bg(unit: str = None):
 
 
 DEFAULT_WATERMARK_CFG = config.item("draw.default_watermark")
+REDESIGNED_WATERMARK_CFG = config.item("draw.redesigned_watermark")
+
+
+def get_redesigned_watermark() -> str:
+    """读取重构界面通用水印，未配置时回退默认水印。"""
+    return config.get("draw.redesigned_watermark", "") or DEFAULT_WATERMARK_CFG.get()
 
 
 # ================================ 窄图水印适配 ================================ #
@@ -281,3 +287,406 @@ PLAY_RESULT_COLORS = {
 }
 
 
+
+
+# ================================ Unity 富文本渲染 ================================ #
+
+_UNITY_NAMED_COLORS = {
+    "red": (232, 68, 68, 255),
+    "blue": (56, 128, 232, 255),
+    "green": (46, 174, 102, 255),
+    "yellow": (218, 168, 24, 255),
+    "orange": (238, 128, 36, 255),
+    "purple": (148, 86, 218, 255),
+    "pink": (236, 102, 164, 255),
+    "cyan": (34, 178, 198, 255),
+    "aqua": (34, 178, 198, 255),
+    "magenta": (218, 64, 186, 255),
+    "white": (255, 255, 255, 255),
+    "black": (24, 28, 38, 255),
+    "grey": (118, 126, 142, 255),
+    "gray": (118, 126, 142, 255),
+    "gold": (214, 152, 24, 255),
+    "lightblue": (88, 164, 242, 255),
+    "lime": (106, 196, 56, 255),
+}
+
+_UNITY_TAG_RE = re.compile(r"<(/?)([^<>]+?)>")
+
+
+@dataclass
+class UnityRichRun:
+    text: str
+    color: Optional[Tuple[int, int, int, int]]
+    size: int
+    bold: bool
+    italic: bool
+    underline: bool
+    strike: bool
+
+
+def _parse_unity_color(s: str) -> Optional[Tuple[int, int, int, int]]:
+    s = s.strip().lower()
+    if s in _UNITY_NAMED_COLORS:
+        return _UNITY_NAMED_COLORS[s]
+    if s.startswith("#"):
+        h = s[1:]
+        if len(h) == 3 and all(c in "0123456789abcdef" for c in h):
+            return (int(h[0] * 2, 16), int(h[1] * 2, 16), int(h[2] * 2, 16), 255)
+        if len(h) == 4 and all(c in "0123456789abcdef" for c in h):
+            return (int(h[0] * 2, 16), int(h[1] * 2, 16), int(h[2] * 2, 16), int(h[3] * 2, 16))
+        if len(h) == 6 and all(c in "0123456789abcdef" for c in h):
+            return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), 255)
+        if len(h) == 8 and all(c in "0123456789abcdef" for c in h):
+            return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), int(h[6:8], 16))
+    return None
+
+
+def parse_unity_richtext(
+    raw: str,
+    base_size: int,
+    min_size: int = 14,
+    max_size: int = 62,
+    default_bold: bool = False,
+    tmp_base: float = 34.0,
+) -> List[UnityRichRun]:
+    """按白名单解析 Unity TMP 富文本标签，无法识别的标签静默清洗。
+
+    仅用于展示层排版，不影响绑定验证读取原始签名文本。
+    """
+    if not raw:
+        return []
+    color_stack: List[Optional[Tuple[int, int, int, int]]] = [None]
+    size_stack: List[int] = [base_size]
+    bold_n = 1 if default_bold else 0
+    italic_n = 0
+    underline_n = 0
+    strike_n = 0
+    runs: List[UnityRichRun] = []
+
+    def push_text(seg: str):
+        if not seg:
+            return
+        runs.append(
+            UnityRichRun(
+                text=seg,
+                color=color_stack[-1],
+                size=size_stack[-1],
+                bold=bold_n > 0,
+                italic=italic_n > 0,
+                underline=underline_n > 0,
+                strike=strike_n > 0,
+            )
+        )
+
+    pos = 0
+    for m in _UNITY_TAG_RE.finditer(raw):
+        push_text(raw[pos:m.start()])
+        pos = m.end()
+        is_close = m.group(1) == "/"
+        body = m.group(2).strip()
+        low = body.lower()
+
+        if not is_close:
+            if low.startswith("#"):
+                col = _parse_unity_color(low)
+                if col:
+                    color_stack.append(col)
+                continue
+            if low.startswith("color="):
+                col = _parse_unity_color(low.split("=", 1)[1].strip().strip('"').strip("'"))
+                if col:
+                    color_stack.append(col)
+                continue
+            if low.startswith("size="):
+                val = low.split("=", 1)[1].strip().strip('"').strip("'")
+                try:
+                    if val.endswith("%"):
+                        sz = round(base_size * float(val[:-1]) / 100.0)
+                    elif val.startswith("+") or val.startswith("-"):
+                        sz = round(size_stack[-1] + float(val) * (base_size / tmp_base))
+                    else:
+                        sz = round(base_size * (float(val) / tmp_base))
+                    size_stack.append(max(min_size, min(max_size, sz)))
+                except ValueError:
+                    pass
+                continue
+            if low == "b":
+                bold_n += 1
+            elif low == "i":
+                italic_n += 1
+            elif low == "u":
+                underline_n += 1
+            elif low == "s":
+                strike_n += 1
+            elif low in ("br", "br/"):
+                push_text("\n")
+        else:
+            if low == "color" and len(color_stack) > 1:
+                color_stack.pop()
+            elif low == "size" and len(size_stack) > 1:
+                size_stack.pop()
+            elif low == "b":
+                bold_n = max(1 if default_bold else 0, bold_n - 1)
+            elif low == "i":
+                italic_n = max(0, italic_n - 1)
+            elif low == "u":
+                underline_n = max(0, underline_n - 1)
+            elif low == "s":
+                strike_n = max(0, strike_n - 1)
+
+    push_text(raw[pos:])
+    return runs
+
+
+def _unity_run_font(run: UnityRichRun):
+    return get_font(DEFAULT_BOLD_FONT if run.bold else DEFAULT_FONT, run.size)
+
+
+def _draw_richtext_line_alpha(img: Image.Image, p0: Tuple[int, int], p1: Tuple[int, int], fill: Tuple[int, int, int, int], width: int = 1):
+    x0, y0 = min(p0[0], p1[0]), min(p0[1], p1[1])
+    x1, y1 = max(p0[0], p1[0]), max(p0[1], p1[1])
+    lw, lh = max(1, x1 - x0 + width), max(1, y1 - y0 + width)
+    layer = Image.new("RGBA", (lw, lh), (0, 0, 0, 0))
+    ImageDraw.Draw(layer).line([(p0[0] - x0, p0[1] - y0), (p1[0] - x0, p1[1] - y0)], fill=fill, width=width)
+    img.alpha_composite(layer, (x0, y0))
+
+
+def _render_unity_rich_run(
+    img: Image.Image,
+    x: int,
+    baseline_y: int,
+    text: str,
+    run: UnityRichRun,
+    default_color: Tuple[int, int, int, int],
+    on_light_glass: bool,
+    force_shadow: Optional[Tuple[int, int, int, int]] = None,
+    shadow_offset: Tuple[int, int] = (1, 2),
+) -> int:
+    font = _unity_run_font(run)
+    col = run.color if run.color is not None else default_color
+    w = int(round(get_text_width(font, text)))
+    if w <= 0:
+        return 0
+    asc, desc = font.getmetrics()
+    lum = 0.299 * col[0] + 0.587 * col[1] + 0.114 * col[2]
+    need_light_backing = on_light_glass and lum > 155
+    dark_on_dark = (not on_light_glass) and lum < 95
+    has_alpha_shadow = force_shadow is not None and len(force_shadow) == 4 and force_shadow[3] < 255
+    has_alpha_fill = len(col) == 4 and col[3] < 255
+
+    if run.italic or need_light_backing or dark_on_dark or has_alpha_shadow or has_alpha_fill:
+        sh_pad = max(abs(shadow_offset[0]), abs(shadow_offset[1])) if force_shadow is not None else 0
+        pad_x = int(round((asc + desc) * 0.28)) + 4 + sh_pad
+        pad_y = 4 + sh_pad
+        gw, gh = w + pad_x * 2, asc + desc + pad_y * 2
+        tmp = Image.new("RGBA", (gw, gh), (0, 0, 0, 0))
+        tdr = ImageDraw.Draw(tmp)
+        tx, ty = pad_x, pad_y + asc
+        if dark_on_dark:
+            for ox, oy in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
+                tdr.text((tx + ox, ty + oy), text, font=font, fill=(255, 255, 255, 195), anchor="ls")
+        elif force_shadow is not None:
+            tdr.text((tx + shadow_offset[0], ty + shadow_offset[1]), text, font=font, fill=force_shadow, anchor="ls")
+        elif need_light_backing:
+            tdr.text((tx, ty + 1), text, font=font, fill=(32, 38, 58, 150), anchor="ls")
+            tdr.text((tx + 1, ty + 1), text, font=font, fill=(32, 38, 58, 95), anchor="ls")
+        tdr.text((tx, ty), text, font=font, fill=col, anchor="ls")
+        if run.italic:
+            shear = 0.20
+            tmp = tmp.transform((gw, gh), Image.Transform.AFFINE, (1, shear, -shear * ty, 0, 1, 0), resample=Image.Resampling.BICUBIC)
+        img.alpha_composite(tmp, (x - pad_x, baseline_y - asc - pad_y))
+    else:
+        dr = ImageDraw.Draw(img)
+        if force_shadow is not None:
+            dr.text((x + shadow_offset[0], baseline_y + shadow_offset[1]), text, font=font, fill=force_shadow, anchor="ls")
+        dr.text((x, baseline_y), text, font=font, fill=col, anchor="ls")
+
+    if run.underline:
+        _draw_richtext_line_alpha(img, (x, baseline_y + 3), (x + w, baseline_y + 3), col, width=max(1, run.size // 14))
+    if run.strike:
+        sy = baseline_y - asc // 3
+        _draw_richtext_line_alpha(img, (x, sy), (x + w, sy), col, width=max(1, run.size // 14))
+    return w
+
+
+def draw_unity_richtext_single_line_centered(
+    img: Image.Image,
+    cx: int,
+    baseline_y: int,
+    raw: str,
+    base_size: int,
+    max_w: int,
+    default_color: Tuple[int, int, int, int],
+    default_bold: bool = True,
+    on_light_glass: bool = False,
+    force_shadow: Optional[Tuple[int, int, int, int]] = (0, 0, 0, 195),
+):
+    """在指定基线居中绘制单行 Unity 富文本，超宽时等比收缩避免溢出。"""
+    runs = parse_unity_richtext(raw, base_size=base_size, min_size=16, max_size=base_size + 4, default_bold=default_bold)
+    if not runs:
+        return
+    total_w = sum(get_text_width(_unity_run_font(r), r.text) for r in runs)
+    if total_w > max_w and total_w > 0:
+        sc = max_w / total_w
+        runs = [UnityRichRun(r.text, r.color, max(14, round(r.size * sc)), r.bold, r.italic, r.underline, r.strike) for r in runs]
+        total_w = sum(get_text_width(_unity_run_font(r), r.text) for r in runs)
+    cur_x = round(cx - total_w / 2)
+    for r in runs:
+        cur_x += _render_unity_rich_run(img, cur_x, baseline_y, r.text, r, default_color, on_light_glass, force_shadow=force_shadow)
+
+
+def draw_unity_richtext_multiline_box(
+    img: Image.Image,
+    x: int,
+    y: int,
+    max_w: int,
+    max_h: int,
+    raw: str,
+    base_size: int,
+    default_color: Tuple[int, int, int, int],
+    on_light_glass: bool = True,
+    center_if_single_line: bool = True,
+    min_size: int = 14,
+    max_size: int = 62,
+):
+    """在矩形区域内自动换行绘制多行 Unity 富文本，超高时按行截断。"""
+    runs = parse_unity_richtext(raw, base_size=base_size, min_size=min_size, max_size=max_size, default_bold=False, tmp_base=34.0)
+    if not runs:
+        return
+
+    lines: List[List[UnityRichRun]] = [[]]
+    cur_w = 0.0
+    for run in runs:
+        font = _unity_run_font(run)
+        parts = run.text.split("\n")
+        for p_idx, seg in enumerate(parts):
+            if p_idx > 0:
+                lines.append([])
+                cur_w = 0.0
+            buf = ""
+            for ch in seg:
+                cw = get_text_width(font, ch)
+                if cur_w + cw > max_w and (lines[-1] or buf):
+                    if buf:
+                        lines[-1].append(UnityRichRun(buf, run.color, run.size, run.bold, run.italic, run.underline, run.strike))
+                        buf = ""
+                    lines.append([])
+                    cur_w = 0.0
+                buf += ch
+                cur_w += cw
+            if buf:
+                lines[-1].append(UnityRichRun(buf, run.color, run.size, run.bold, run.italic, run.underline, run.strike))
+
+    while lines and not lines[-1]:
+        lines.pop()
+    if not lines:
+        return
+
+    line_metrics = []
+    for ln in lines:
+        if not ln:
+            line_metrics.append((base_size, 4, base_size + 8))
+            continue
+        max_asc = max(_unity_run_font(r).getmetrics()[0] for r in ln)
+        max_desc = max(_unity_run_font(r).getmetrics()[1] for r in ln)
+        line_gap = max(6, round(max_asc * 0.24))
+        line_metrics.append((max_asc, max_desc, max_asc + max_desc + line_gap))
+
+    kept = []
+    acc_h = 0
+    for ln, (asc, desc, lh) in zip(lines, line_metrics):
+        needed = asc + desc if not kept else lh
+        if acc_h + needed > max_h and kept:
+            break
+        kept.append((ln, asc, desc, lh))
+        acc_h += needed
+
+    total_block_h = sum(item[3] for item in kept[:-1]) + (kept[-1][1] + kept[-1][2])
+    start_y = y + max(0, (max_h - total_block_h) // 2) if (center_if_single_line and len(kept) == 1) else y
+
+    cur_top = start_y
+    dark_glass_shadow = None if on_light_glass else (8, 12, 24, 96)
+    for ln, asc, desc, lh in kept:
+        baseline_y = cur_top + asc
+        cur_x = x
+        for r in ln:
+            cur_x += _render_unity_rich_run(
+                img, cur_x, baseline_y, r.text, r, default_color, on_light_glass, force_shadow=dark_glass_shadow
+            )
+        cur_top += lh
+
+
+def render_unity_richtext_single_line_image(
+    raw: str,
+    base_size: int,
+    max_w: int,
+    default_color: Tuple[int, int, int, int],
+    default_bold: bool = True,
+    on_light_glass: bool = True,
+    force_shadow: Optional[Tuple[int, int, int, int]] = None,
+    scale: float = 1.5,
+) -> Tuple[Image.Image, int, int]:
+    """将单行 Unity 富文本按高倍率渲染为透明图片，供传统 Canvas 的 ImageBox 复用。"""
+    s_base = max(12, round(base_size * scale))
+    s_max_w = max(40, round(max_w * scale))
+    runs = parse_unity_richtext(
+        raw, base_size=s_base, min_size=max(12, round(14 * scale)), max_size=round((base_size + 4) * scale), default_bold=default_bold
+    )
+    if not runs:
+        empty = Image.new("RGBA", (max(1, round(10 * scale)), max(1, round(base_size * 1.25 * scale))), (0, 0, 0, 0))
+        return empty, 10, round(base_size * 1.25)
+
+    total_w = sum(get_text_width(_unity_run_font(r), r.text) for r in runs)
+    if total_w > s_max_w and total_w > 0:
+        sc = s_max_w / total_w
+        runs = [UnityRichRun(r.text, r.color, max(12, round(r.size * sc)), r.bold, r.italic, r.underline, r.strike) for r in runs]
+        total_w = sum(get_text_width(_unity_run_font(r), r.text) for r in runs)
+
+    max_asc = max(_unity_run_font(r).getmetrics()[0] for r in runs)
+    max_desc = max(_unity_run_font(r).getmetrics()[1] for r in runs)
+    pad_x = max(4, round(6 * scale))
+    pad_y = max(3, round(4 * scale))
+    img_w = max(1, int(round(total_w)) + pad_x * 2)
+    img_h = max(1, max_asc + max_desc + pad_y * 2)
+    out = Image.new("RGBA", (img_w, img_h), (0, 0, 0, 0))
+
+    cur_x = pad_x
+    baseline_y = pad_y + max_asc
+    sh_off = (max(1, round(1.5 * scale)), max(1, round(2 * scale)))
+    for r in runs:
+        cur_x += _render_unity_rich_run(
+            out, cur_x, baseline_y, r.text, r, default_color, on_light_glass, force_shadow=force_shadow, shadow_offset=sh_off
+        )
+    return out, max(1, round(img_w / scale)), max(1, round(img_h / scale))
+
+
+def render_unity_richtext_multiline_image(
+    raw: str,
+    box_w: int,
+    box_h: int,
+    base_size: int,
+    default_color: Tuple[int, int, int, int],
+    on_light_glass: bool = True,
+    scale: float = 1.5,
+) -> Tuple[Image.Image, int, int]:
+    """将多行 Unity 富文本按高倍率渲染为透明图片，供传统 Canvas 的 ImageBox 复用。"""
+    s_w = max(1, round(box_w * scale))
+    s_h = max(1, round(box_h * scale))
+    out = Image.new("RGBA", (s_w, s_h), (0, 0, 0, 0))
+    if raw and raw.strip():
+        draw_unity_richtext_multiline_box(
+            out,
+            0,
+            0,
+            s_w,
+            s_h,
+            raw,
+            base_size=max(12, round(base_size * scale)),
+            default_color=default_color,
+            on_light_glass=on_light_glass,
+            center_if_single_line=False,
+            min_size=max(12, round(13 * scale)),
+            max_size=round(48 * scale),
+        )
+    return out, box_w, box_h
