@@ -1329,6 +1329,12 @@ class RegionRipAssetManger:
         parts = current.split('/')
         if len(parts) == 4 and parts[0] == 'gacha' and parts[2] == 'screen':
             variants.append('/'.join(parts[:3] + ['texture', parts[-1]]))
+        # 更新器对羁绊牌与 MySekai 缩略图等资源采用同名子目录导出（{stem}/{stem}.png）。
+        nested_stem_prefixes = ('bonds_honor/word/', 'bonds_honor/character/', 'mysekai/thumbnail/')
+        if current.endswith('.png') and current.startswith(nested_stem_prefixes) and len(parts) >= 2:
+            stem = Path(parts[-1]).stem
+            if parts[-2] != stem:
+                variants.append('/'.join((*parts[:-1], stem, parts[-1])))
         if path.endswith('.asset'):
             variants.extend(item[:-5] + '.asset' for item in list(variants))
         if score and current.endswith('.txt'):
@@ -1339,6 +1345,43 @@ class RegionRipAssetManger:
             if len(parts) >= 2 and not parts[-2].endswith('_rip'):
                 variants.append('/'.join(parts[:-2] + [parts[-2] + '_rip', parts[-1]]))
         return list(dict.fromkeys(variants))
+
+    @staticmethod
+    def _is_html_challenge_payload(data: bytes) -> bool:
+        """判断字节内容是否为网关反爬或 HTML 错误页。"""
+        if not data:
+            return False
+        head = data[:512]
+        prefix = head.lstrip().lower()
+        return (
+            prefix.startswith((b'<script', b'<!doctype html', b'<html'))
+            or b'eo_bot_ssid=' in head.lower()
+        )
+
+    @classmethod
+    def _is_valid_downloaded_asset(cls, path: str, data: bytes, content_type: str = '') -> bool:
+        """校验下载到的资源内容与目标后缀是否匹配，拒绝反爬 HTML 污染缓存。"""
+        if not data:
+            return False
+        ctype = content_type.split(';', 1)[0].strip().lower()
+        suffix = Path(path.replace('_rip/', '/')).suffix.lower()
+        if suffix not in ('.html', '.htm') and (
+            ctype in ('text/html', 'application/xhtml+xml')
+            or cls._is_html_challenge_payload(data)
+        ):
+            return False
+        if suffix in ('.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp'):
+            return (
+                data.startswith(b'\x89PNG\r\n\x1a\n')
+                or data.startswith(b'\xff\xd8\xff')
+                or (len(data) >= 12 and data[:4] == b'RIFF' and data[8:12] == b'WEBP')
+                or data.startswith((b'GIF87a', b'GIF89a'))
+                or data.startswith(b'BM')
+            )
+        if suffix == '.json':
+            head = data[:64].lstrip()
+            return head.startswith((b'{', b'[', b'\xef\xbb\xbf{', b'\xef\xbb\xbf['))
+        return True
 
     def get_local_asset_cache_path(
         self,
@@ -1355,6 +1398,11 @@ class RegionRipAssetManger:
                     cache_age = datetime.now().timestamp() - os.path.getmtime(cache_path)
                     if cache_age >= cache_expire_secs:
                         continue
+                # 跳过此前被上游反爬页写入的小体积 HTML 坏缓存，允许命中其他候选路径。
+                if Path(cache_rel_path).suffix.lower() not in ('.html', '.htm') and os.path.getsize(cache_path) < 4096:
+                    with open(cache_path, 'rb') as stream:
+                        if self._is_html_challenge_payload(stream.read(512)):
+                            continue
                 return cache_path
             except OSError:
                 # 缓存可能在检查期间被更新器替换，按未命中继续尝试其他路径。
@@ -1374,12 +1422,18 @@ class RegionRipAssetManger:
             )
         return cls._all_mgrs[region]
 
-    async def _download_data(self, url: str, timeout: int) -> bytes:
+    async def _download_data(self, url: str, timeout: int, *, expected_path: str | None = None) -> bytes:
         async def do_download():
             async with get_client_session().get(url, verify_ssl=False) as resp:
                 if resp.status != 200:
                     raise HttpError(resp.status, '请求失败')
-                return await resp.read()
+                data = await resp.read()
+                content_type = resp.headers.get('Content-Type', '')
+                if expected_path is not None and not self._is_valid_downloaded_asset(expected_path, data, content_type):
+                    raise ValueError(
+                        f"上游返回非预期内容 (content-type={content_type or 'unknown'}, bytes={len(data)})"
+                    )
+                return data
         async with asset_request_slot():
             started = time.perf_counter()
             if not timeout:
@@ -1454,7 +1508,10 @@ class RegionRipAssetManger:
                         time.time() - os.path.getmtime(cache_path) >= cache_expire_secs):
                     continue
                 with open(cache_path, 'rb') as stream:
-                    return stream.read()
+                    data = stream.read()
+                if Path(relative).suffix.lower() not in ('.html', '.htm') and self._is_html_challenge_payload(data):
+                    continue
+                return data
             except OSError:
                 continue
         return None
@@ -1510,7 +1567,9 @@ class RegionRipAssetManger:
                 if not source.base_url.endswith("/"):
                     source.base_url += "/"
                 url = source.url_map_method(source.base_url + path)
-                data = await self._download_data(url, get_cfg_or_value(timeout))
+                data = await self._download_data(url, get_cfg_or_value(timeout), expected_path=path)
+                if not self._is_valid_downloaded_asset(path, data):
+                    raise ValueError(f"上游返回无效资源内容 (bytes={len(data)})")
                 if use_cache:
                     if read_in_pool:
                         await run_in_pool_until_complete(self._write_cached_asset, cache_path, data)
@@ -1575,10 +1634,10 @@ class RegionRipAssetManger:
                 if not source.base_url.endswith("/"):
                     source.base_url += "/"
                 url = source.url_map_method(source.base_url + path)
-                data = await self._download_data(url, get_cfg_or_value(timeout))
-                create_parent_folder(cache_path)
-                with open(cache_path, "wb") as f:
-                    f.write(data)
+                data = await self._download_data(url, get_cfg_or_value(timeout), expected_path=path)
+                if not self._is_valid_downloaded_asset(path, data):
+                    raise ValueError(f"上游返回无效资源内容 (bytes={len(data)})")
+                self._write_cached_asset(cache_path, data)
                 return cache_path
             
             except Exception as e:

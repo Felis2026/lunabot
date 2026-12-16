@@ -29,6 +29,27 @@ async def get_vs_cuid(ctx: SekaiHandlerContext, cid: int, unit: str):
             return item['id']
     raise ValueError(f"未找到vs {cid} 在组合 {unit} 的cuid")
 
+
+async def _load_bond_chara_sd_image(ctx: SekaiHandlerContext, cuid: int) -> Image.Image:
+    """加载羁绊牌 Q 版角色立绘，本区缺失本地资源时回退复用日服或国服本地缓存。"""
+    asset_path = f"bonds_honor/character/chr_sd_{cuid:02d}_01.png"
+    if ctx.rip.get_local_asset_cache_path(asset_path):
+        img = await ctx.rip.img(asset_path, allow_error=True, default=None)
+        if img is not None:
+            return img
+    # 羁绊牌角色 Q 版立绘不含区服文字，各区服素材一致，可直接复用本地已有区服文件。
+    for fallback_region in ("jp", "cn"):
+        if fallback_region == ctx.region:
+            continue
+        try:
+            fallback_rip = RegionRipAssetManger.get(fallback_region)
+            local_path = fallback_rip.get_local_asset_cache_path(asset_path)
+            if local_path:
+                return open_image(local_path)
+        except Exception:
+            continue
+    return await ctx.rip.img(asset_path)
+
 # 合成完整头衔图片
 async def compose_full_honor_image(ctx: SekaiHandlerContext, profile_honor: Dict, is_main: bool, profile=None):
     logger.info(f"合成头衔 profile_honor={profile_honor}, is_main={is_main}")
@@ -95,7 +116,7 @@ async def compose_full_honor_image(ctx: SekaiHandlerContext, profile_honor: Dict
         img1 = ctx.static_imgs.get(f'honor/bonds/{c1}{suffix}.png').copy()
         img2 = ctx.static_imgs.get(f'honor/bonds/{c2}{suffix}.png').copy()
         x = 190 if is_main else 90
-        img2 = img2.crop((x, 0, 380, 80))
+        img2 = img2.crop((x, 0, img2.width, img2.height))
         img1.paste(img2, (x, 0))
         return img1
   
@@ -151,7 +172,7 @@ async def compose_full_honor_image(ctx: SekaiHandlerContext, profile_honor: Dict
         cuid1 = bhonor['gameCharacterUnitId1']
         cuid2 = bhonor['gameCharacterUnitId2']
         rarity = bhonor['honorRarity']
-        view_type = profile_honor['bondsHonorViewType'] 
+        view_type = profile_honor.get('bondsHonorViewType') or 'normal'
         rev = 'reverse' in view_type
 
         img = get_bond_bg(cuid1, cuid2, is_main, rev)
@@ -168,8 +189,8 @@ async def compose_full_honor_image(ctx: SekaiHandlerContext, profile_honor: Dict
             if swapped:
                 cuid1, cuid2 = cuid2, cuid1
 
-        c1_img = await ctx.rip.img(f"bonds_honor/character/chr_sd_{cuid1:02d}_01.png")
-        c2_img = await ctx.rip.img(f"bonds_honor/character/chr_sd_{cuid2:02d}_01.png")
+        c1_img = await _load_bond_chara_sd_image(ctx, cuid1)
+        c2_img = await _load_bond_chara_sd_image(ctx, cuid2)
         # 当前人物素材保留完整画布，旧偏移表与其坐标不匹配。
         # 主牌和副牌均按画布中心定位，避免人物偏移后被中线裁掉。
         c1_face = c1_img.size[0] // 2
