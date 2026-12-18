@@ -1004,6 +1004,7 @@ class RegionMasterDataCollection:
         self.world_bloom_support_deck_unit_event_limited_bonuses            = RegionMasterDataWrapper(region, "worldBloomSupportDeckUnitEventLimitedBonuses")
         self.ingame_combos                                                  = RegionMasterDataWrapper(region, "ingameCombos")
         self.ingame_notes                                                   = RegionMasterDataWrapper(region, "ingameNotes")
+        self.configs                                                        = RegionMasterDataWrapper(region, "configs")
         # 终章表需显式注册并由组卡同步调用，单靠上游版本更新不会自动下载新表。
         self.event_card_bonus_limits                                        = RegionMasterDataWrapper(region, "eventCardBonusLimits")
         self.event_honor_bonuses                                             = RegionMasterDataWrapper(region, "eventHonorBonuses")

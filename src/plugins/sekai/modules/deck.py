@@ -114,6 +114,7 @@ SINGLE_ALG_RECOMMEND_TIMEOUT_CFG = config.item('deck.timeout.single_alg')
 BONUS_RECOMMEND_TIMEOUT_CFG = config.item('deck.timeout.bonus_target')
 RECOMMEND_ALGS_CFG = config.item('deck.default_algs')
 RECOMMEND_ALG_NAMES = {
+    'xbb': '精确搜索',
     'dfs': '暴力搜索',
     'sa': '模拟退火',
     'ga': '遗传算法',
@@ -1813,8 +1814,12 @@ async def extract_mysekai_options(ctx: SekaiHandlerContext, args: str) -> Dict:
     )
     additional, args = extract_addtional_options(args)
 
-    options.algorithm = "ga"
+    options.algorithm = "xbb"
     options.timeout_ms = int(RECOMMEND_TIMEOUT_CFG.get() * 1000)
+    if "dfs" in args:
+        options.algorithm = "dfs"
+        args = args.replace("dfs", "").strip()
+        options.timeout_ms = int(SINGLE_ALG_RECOMMEND_TIMEOUT_CFG.get() * 1000)
     options.live_type = "mysekai"
 
     args = extract_fixed_cards_and_characters(args, options)
@@ -4065,15 +4070,16 @@ async def compose_deck_recommend_image(
                 # 说明
                 with VSplit().set_content_align('lt').set_item_align('lt').set_sep(4):
                     tip_style = TextStyle(font=DEFAULT_FONT, size=16, color=(20, 20, 20))
-                    TextBox(f"功能移植并修改自33Kit https://3-3.dev/sekai/deck-recommend 算错概不负责", tip_style)
+                    TextBox("功能移植并修改自 33Kit (https://3-3.dev/sekai/deck-recommend)", tip_style)
+                    TextBox("组卡引擎采用 Team-Haruki/sekai-deck-recommend-cpp", tip_style)
                     def tt(t: float) -> str:
                         return f"{t*1000:.0f}ms" if t < 1 else f"{t:.2f}s"
-                    alg_and_cost_text = "本次组卡使用算法: "
+                    alg_and_cost_text = "本次组卡使用算法："
                     for alg in cost_times:
-                        alg_and_cost_text += f"{alg.upper()}-{RECOMMEND_ALG_NAMES[alg]} (等待{tt(wait_times[alg])}/耗时{tt(cost_times[alg])}) + "
+                        alg_and_cost_text += f"{alg.upper()}-{RECOMMEND_ALG_NAMES.get(alg, alg)} (等待{tt(wait_times[alg])}/耗时{tt(cost_times[alg])}) + "
                     alg_and_cost_text = alg_and_cost_text[:-3]
                     TextBox(alg_and_cost_text, tip_style)
-                    TextBox(f"若发现组卡漏掉最优解可指定固定卡牌再尝试，发送“{ctx.original_trigger_cmd}help”获取详细帮助", tip_style)
+                    TextBox(f"发送“{ctx.original_trigger_cmd}help”获取详细帮助，计算结果仅供参考", tip_style)
 
     add_watermark(canvas)
 
@@ -4204,36 +4210,70 @@ DECKREC_DATA_UPDATE_INTERVAL_CFG = config.item('deck.data_update_interval_second
 
 # ================================ 组卡服务MasterData同步 ================================ #
 
+# 记录当前 MasterData 版本下已确认上游未提供的可选表，避免每 30 秒同步循环重复 404 和刷屏告警。
+_OPTIONAL_MASTERDATA_ABSENT_VERSIONS: dict[tuple[str, str], str] = {}
+
+
+async def _get_optional_masterdata_source_version(region: str) -> str | None:
+    """读取区服当前 MasterData 来源版本号，供可选表按版本跳过已知缺失。"""
+    try:
+        return str((await RegionMasterDbManager.get(region).get_latest_source()).version)
+    except Exception:
+        return None
+
+
 async def get_optional_deckrec_masterdata_path_map(
     ctx: SekaiHandlerContext,
 ) -> dict[str, str]:
-    """主动更新 JP/CN 终章表，其他可选表按已有缓存同步。"""
+    """主动更新 JP/CN 终章表及上游提供的 configs 表，缺失则留空，其余可选表按已有缓存同步。"""
 
     path_map: dict[str, str] = {}
+    source_version: str | None = None
+    source_version_checked = False
     for spec in get_optional_deck_masterdata_specs():
         wrapper = getattr(ctx.md, spec.attribute)
         cache_path = wrapper.mgr.get_cache_path(ctx.region)
-        proactive = spec.capability == "finale" and ctx.region in {"jp", "cn"}
-        if not proactive and not os.path.isfile(cache_path):
+        has_cache = os.path.isfile(cache_path)
+        is_configs = spec.capability == "configs"
+        proactive = is_configs or (spec.capability == "finale" and ctx.region in {"jp", "cn"})
+        if not proactive and not has_cache:
             continue
+        absent_key = (ctx.region, spec.filename)
+        if is_configs and not has_cache:
+            if not source_version_checked:
+                source_version = await _get_optional_masterdata_source_version(ctx.region)
+                source_version_checked = True
+            if source_version and _OPTIONAL_MASTERDATA_ABSENT_VERSIONS.get(absent_key) == source_version:
+                continue
         try:
             path_map[spec.filename] = await wrapper.get_path()
+            _OPTIONAL_MASTERDATA_ABSENT_VERSIONS.pop(absent_key, None)
         except Exception as exc:
-            # ================================ 终章缓存回退 ================================ #
+            # ================================ 可选表缓存回退 ================================ #
             # 刚补齐的缓存可能尚无版本登记；远端失败时仍可提供合法的同区原始表。
             # 空数组是上游有效内容，不能用真假值判断是否可以使用。
-            if proactive and os.path.isfile(cache_path):
+            if proactive and has_cache:
                 try:
                     cached = await aload_json(cache_path)
                     if isinstance(cached, list):
                         path_map[spec.filename] = cache_path
                         logger.warning(
-                            f"{ctx.region} 终章数据 {spec.filename} 更新失败，使用本地缓存: "
+                            f"{ctx.region} 可选组卡数据 {spec.filename} 更新失败，使用本地缓存: "
                             f"{get_exc_desc(exc)}"
                         )
                         continue
                 except Exception:
                     pass
+            if is_configs:
+                if not source_version_checked:
+                    source_version = await _get_optional_masterdata_source_version(ctx.region)
+                    source_version_checked = True
+                if source_version:
+                    _OPTIONAL_MASTERDATA_ABSENT_VERSIONS[absent_key] = source_version
+                    logger.info(
+                        f"跳过 {ctx.region} 可选组卡数据 {spec.filename}（当前版本 {source_version} 未提供）"
+                    )
+                    continue
             # 可选数据失败不能拖垮其他组卡功能。
             logger.warning(
                 f"跳过 {ctx.region} 可选组卡数据 {spec.filename}: "

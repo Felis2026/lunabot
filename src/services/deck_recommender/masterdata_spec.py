@@ -91,9 +91,10 @@ WL_LIMITED_DECK_MASTERDATA_SPECS: tuple[DeckMasterDataSpec, ...] = (
     ),
 )
 
-# 终章表由 JP/CN 主动获取；逐音符表保留已有缓存才同步的策略。
+# 终章表由 JP/CN 主动获取；configs 表按区服上游是否提供按需获取，缺失则留空；逐音符表保留已有缓存才同步。
 # 旧区服可能尚未发布可选表，缺失不能阻止其他组卡；Preview 只携带两区共有表。
 HARUKI_OPTIONAL_DECK_MASTERDATA_SPECS: tuple[DeckMasterDataSpec, ...] = (
+    DeckMasterDataSpec("configs", "configs.json", "configs"),
     DeckMasterDataSpec("ingame_combos", "ingameCombos.json", "exact_score"),
     DeckMasterDataSpec("ingame_notes", "ingameNotes.json", "exact_score"),
     DeckMasterDataSpec("event_card_bonus_limits", "eventCardBonusLimits.json", "finale"),
