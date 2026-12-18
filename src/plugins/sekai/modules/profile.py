@@ -1534,12 +1534,26 @@ def is_user_hide_deck_name(ctx: SekaiHandlerContext, qid: Optional[int]) -> bool
     return qid in hide_list
 
 
-def is_user_hide_power(ctx: SekaiHandlerContext, qid: Optional[int]) -> bool:
-    """读取是否隐藏个人信息卡片中的总综合力与综合力构成。"""
+def get_user_power_display_mode(ctx: SekaiHandlerContext, qid: Optional[int]) -> str:
+    """读取个人信息卡片中综合力区域的展示状态。
+
+    Returns:
+        "show" 表示已开启显示，"hidden" 表示主动隐藏，"default_hidden" 表示未设置时的默认隐藏。
+    """
     if qid is None:
-        return False
+        return "default_hidden"
+    show_list = profile_db.get("show_power_list", {}).get(ctx.region, [])
+    if qid in show_list:
+        return "show"
     hide_list = profile_db.get("hide_power_list", {}).get(ctx.region, [])
-    return qid in hide_list
+    if qid in hide_list:
+        return "hidden"
+    return "default_hidden"
+
+
+def is_user_hide_power(ctx: SekaiHandlerContext, qid: Optional[int]) -> bool:
+    """判断个人信息卡片中的总综合力与综合力构成是否隐藏。"""
+    return get_user_power_display_mode(ctx, qid) != "show"
 
 
 def _resolve_profile_target_qid(ctx: SekaiHandlerContext) -> Optional[int]:
@@ -2550,11 +2564,12 @@ def _v2_draw_foreground(
     uid_display: str,
     watermark: str,
     hide_deck_name: bool = False,
-    hide_power: bool = False,
+    power_display_mode: str = "default_hidden",
 ) -> Image.Image:
     """在已绘制毛玻璃底层的 16:9 画布上按当前倍率同步合成全部前景卡片与文本。"""
     img = img.convert("RGBA")
     s = _v2_s
+    hide_power = power_display_mode != "show"
 
     right_overall_dark = use_custom_bg and _v2_is_dark_region(
         img, (_V2_MID_X, _V2_RIGHT_Y, _V2_FAR_X + _V2_FAR_W, _V2_RIGHT_Y + _V2_RIGHT_H), threshold=132.0
@@ -2585,7 +2600,7 @@ def _v2_draw_foreground(
             "use_halo": False,
         }
 
-    # 1) 左侧竖卡（支持 WL1 / WL2 原生比例终章框与无框紧阴影默认态）
+    # 1) 左侧竖卡（支持 WL2 / WL3 原生比例终章框与无框紧阴影默认态）
     frame_scaled = frame_native.resize((_V2_FRAME_OUTER_W, _V2_FRAME_OUTER_H), Image.Resampling.LANCZOS) if frame_native else None
     dyb = round(dyb_native * _V2_FRAME_SCALE)
     base_w = _V2_FRAME_OUTER_W - _V2_FRAME_DX_L - _V2_FRAME_DX_R
@@ -2916,15 +2931,20 @@ def _v2_draw_foreground(
         hint_bot = m3_y + m3_h - s(8)
         hint_cy = (hint_top + hint_bot) // 2
         hint_dark = _v2_is_dark_region(img, (dx0, hint_top, dx0 + dw_in, hint_bot), threshold=region_dark_thr)
+        power_hint = (
+            "综合力构成已隐藏"
+            if power_display_mode == "hidden"
+            else "综合力及构成默认隐藏，可发送 /显示综合力 开启"
+        )
         _v2_draw_crisp_text(
             img,
             (dx0 + dw_in // 2, hint_cy),
-            "综合力构成已隐藏",
-            get_font(DEFAULT_FONT, s(14)),
-            (226, 234, 248, 220) if hint_dark else (92, 102, 122, 220),
+            power_hint,
+            get_font(DEFAULT_FONT, s(18)),
+            (234, 240, 252, 235) if hint_dark else (54, 62, 82, 232),
             halo=False,
             anchor="mm",
-            shadow=(8, 12, 24, 110) if hint_dark else None,
+            shadow=(8, 12, 24, 96) if hint_dark else None,
             shadow_offset=(0, 1),
         )
     elif tp_show:
@@ -3163,7 +3183,7 @@ async def _compose_profile_image_v2(
         watermark += "  This background is user-uploaded."
     target_qid = _resolve_profile_target_qid(ctx)
     hide_deck_name = is_user_hide_deck_name(ctx, target_qid)
-    hide_power = is_user_hide_power(ctx, target_qid)
+    power_display_mode = get_user_power_display_mode(ctx, target_qid)
 
     return await run_in_pool(
         _v2_draw_foreground,
@@ -3182,7 +3202,7 @@ async def _compose_profile_image_v2(
         uid_display,
         watermark,
         hide_deck_name,
-        hide_power,
+        power_display_mode,
     )
 
 
@@ -4629,12 +4649,16 @@ pjsk_hide_power = SekaiCmdHandler([
 pjsk_hide_power.check_cdrate(cd).check_wblist(gbl)
 @pjsk_hide_power.handle()
 async def _(ctx: SekaiHandlerContext):
-    lst = profile_db.get("hide_power_list", {})
-    if ctx.region not in lst:
-        lst[ctx.region] = []
-    if ctx.user_id not in lst[ctx.region]:
-        lst[ctx.region].append(ctx.user_id)
-    profile_db.set("hide_power_list", lst)
+    show_lst = profile_db.get("show_power_list", {})
+    if ctx.region in show_lst and ctx.user_id in show_lst[ctx.region]:
+        show_lst[ctx.region].remove(ctx.user_id)
+        profile_db.set("show_power_list", show_lst)
+    hide_lst = profile_db.get("hide_power_list", {})
+    if ctx.region not in hide_lst:
+        hide_lst[ctx.region] = []
+    if ctx.user_id not in hide_lst[ctx.region]:
+        hide_lst[ctx.region].append(ctx.user_id)
+    profile_db.set("hide_power_list", hide_lst)
     return await ctx.asend_reply_msg(f"已隐藏{get_region_name(ctx.region)}个人信息综合力与构成")
 
 
@@ -4646,12 +4670,16 @@ pjsk_show_power = SekaiCmdHandler([
 pjsk_show_power.check_cdrate(cd).check_wblist(gbl)
 @pjsk_show_power.handle()
 async def _(ctx: SekaiHandlerContext):
-    lst = profile_db.get("hide_power_list", {})
-    if ctx.region not in lst:
-        lst[ctx.region] = []
-    if ctx.user_id in lst[ctx.region]:
-        lst[ctx.region].remove(ctx.user_id)
-    profile_db.set("hide_power_list", lst)
+    show_lst = profile_db.get("show_power_list", {})
+    if ctx.region not in show_lst:
+        show_lst[ctx.region] = []
+    if ctx.user_id not in show_lst[ctx.region]:
+        show_lst[ctx.region].append(ctx.user_id)
+    profile_db.set("show_power_list", show_lst)
+    hide_lst = profile_db.get("hide_power_list", {})
+    if ctx.region in hide_lst and ctx.user_id in hide_lst[ctx.region]:
+        hide_lst[ctx.region].remove(ctx.user_id)
+        profile_db.set("hide_power_list", hide_lst)
     return await ctx.asend_reply_msg(f"已显示{get_region_name(ctx.region)}个人信息综合力与构成")
 
 
