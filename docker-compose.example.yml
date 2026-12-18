@@ -8,8 +8,8 @@
       args:
         # 默认使用官方镜像；网络受限时可在 .env 换成可信镜像代理。
         PYTHON_BASE_IMAGE: ${PYTHON_BASE_IMAGE:-python:3.13-bookworm}
-        # 默认固定到当前选定的 Haruki 版本；需要升级时可指定其他 commit。
-        DECKREC_NATIVE_REF: ${DECKREC_NATIVE_REF:-2bccf4656799031ea940bca7c745d447ed61d2a4}
+        # 默认安装当前选定的 Haruki 官方预编译 wheel；需要升级时可指定其他版本。
+        DECKREC_NATIVE_VERSION: ${DECKREC_NATIVE_VERSION:-0.6.3}
     container_name: lunabot_container
     restart: always
     volumes:

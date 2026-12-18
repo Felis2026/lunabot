@@ -105,7 +105,7 @@ deck:
     - https://storage.sekai.best/sekai-best-assets/music_metas.json
     - https://assets.exmeaning.com/musicmeta/music_metas.json
   data_update_interval_seconds: 30
-  default_algs: ['dfs', 'ga']
+  default_algs: ['xbb']
 
   return_deck_num:
     multi: 6

@@ -20,15 +20,17 @@ data directory `data/sekai/deckrec-preview`; use the
 `DECKREC_PREVIEW_DATA_DIR` variables only when those defaults conflict with
 the deployment.
 
-The Docker build defaults to the validated Team Haruki commit configured in
-`docker-compose.example.yml`. Set `DECKREC_NATIVE_REF` to another full commit
-when intentionally testing an upgrade. See the repository
+The Docker build defaults to the validated Team Haruki prebuilt wheel version
+configured in `docker-compose.example.yml`. Set `DECKREC_NATIVE_VERSION` to
+another released version when intentionally testing an upgrade. See the repository
 [`THIRD_PARTY_NOTICES.md`](../../../THIRD_PARTY_NOTICES.md) for source and
 license details.
 
-The selected 0.4.1 kernel supports JP 7.0.0 multi-unit area item effects and
-gates without level rows. Existing calls use its default `by_deck` evaluation;
-no new command parameter is required. Upgrade the official and Preview
+The selected 0.6.3 kernel provides the exact `xbb` branch-and-bound search,
+supports JP 7.0.0 multi-unit area item effects and gates without level rows,
+reads multi-live teammate score ceilings from optional `configs.json` when
+available, and fixes CN/TW/KR basis-point power rounding. Target bonus-list
+searches (`/加成组卡`) remain on `dfs`. Upgrade the official and Preview
 processes together: their manifests include the native version and build ID,
 so existing Preview rulesets must be regenerated after an upgrade.
 

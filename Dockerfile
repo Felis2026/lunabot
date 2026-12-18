@@ -62,45 +62,30 @@ RUN python -m pip install \
     -r requirements.txt
 
 # ================================ Haruki原生组卡 ================================ #
-# 固定到明确的 Haruki 提交，避免重新构建时因上游 master 漂移。
-# 需要试用其他提交时，可通过 build arg 显式指定。
-ARG DECKREC_NATIVE_REPOSITORY=https://github.com/Team-Haruki/sekai-deck-recommend-cpp.git
-ARG DECKREC_NATIVE_REF=2bccf4656799031ea940bca7c745d447ed61d2a4
+# 默认安装 PyPI 官方预编译 wheel，固定版本号避免构建漂移。
+# 需要试用其他版本时，可通过 DECKREC_NATIVE_VERSION build arg 显式指定。
+ARG DECKREC_NATIVE_PACKAGE=haruki-sekai-deck-recommend-cpp
+ARG DECKREC_NATIVE_VERSION=0.6.3
+ARG DECKREC_NATIVE_EXTRA_INDEX_URL=https://pypi.org/simple
 RUN set -eux; \
-    mkdir -p /tmp/deckrec-native/source \
-        "${DECKREC_NATIVE_METADATA_DIR}" \
+    mkdir -p "${DECKREC_NATIVE_METADATA_DIR}" \
         /usr/local/share/licenses/haruki-sekai-deck-recommend-cpp; \
-    git -C /tmp/deckrec-native/source init; \
-    git -C /tmp/deckrec-native/source remote add origin "${DECKREC_NATIVE_REPOSITORY}"; \
-    git -C /tmp/deckrec-native/source fetch --depth 1 origin "${DECKREC_NATIVE_REF}"; \
-    git -C /tmp/deckrec-native/source checkout --detach FETCH_HEAD; \
-    git -C /tmp/deckrec-native/source submodule update --init --recursive; \
-    resolved_commit="$(git -C /tmp/deckrec-native/source rev-parse HEAD)"; \
-    short_commit="$(printf '%s' "${resolved_commit}" | cut -c1-7)"; \
-    printf '%s\n' "${resolved_commit}" > "${DECKREC_NATIVE_METADATA_DIR}/commit"; \
-    printf '%s\n' "${DECKREC_NATIVE_REPOSITORY}" > "${DECKREC_NATIVE_METADATA_DIR}/source-url"; \
-    printf '%s\n' "${DECKREC_NATIVE_REF}" > "${DECKREC_NATIVE_METADATA_DIR}/source-ref"; \
-    printf 'haruki-%s\n' "${short_commit}" > "${DECKREC_NATIVE_METADATA_DIR}/build-id"; \
-    cp /tmp/deckrec-native/source/LICENSE \
-        /usr/local/share/licenses/haruki-sekai-deck-recommend-cpp/LICENSE; \
-    tar --exclude-vcs --exclude='./build' -czf \
-        "${DECKREC_NATIVE_METADATA_DIR}/source.tar.gz" \
-        -C /tmp/deckrec-native/source .; \
-    python -m pip wheel \
-        --no-cache-dir \
-        --no-deps \
-        --wheel-dir /tmp/deckrec-native/wheels \
-        /tmp/deckrec-native/source; \
-    wheel_path="$(find /tmp/deckrec-native/wheels -maxdepth 1 -name '*.whl' -print -quit)"; \
-    test -n "${wheel_path}"; \
+    python -m pip uninstall --yes \
+        sekai-deck-recommend-cpp \
+        haruki-sekai-deck-recommend-cpp \
+        >/dev/null 2>&1 || true; \
     python -m pip install \
         --disable-pip-version-check \
         --no-cache-dir \
         --no-deps \
-        --force-reinstall \
-        "${wheel_path}"; \
-    python -c 'from sekai_deck_recommend_cpp import SekaiDeckRecommend; assert hasattr(SekaiDeckRecommend, "get_world_bloom_support_cards"), "Haruki原生包缺少WL3能力"'; \
-    rm -rf /tmp/deckrec-native
+        --only-binary="${DECKREC_NATIVE_PACKAGE}" \
+        --extra-index-url "${DECKREC_NATIVE_EXTRA_INDEX_URL}" \
+        --trusted-host mirrors.cloud.tencent.com \
+        "${DECKREC_NATIVE_PACKAGE}==${DECKREC_NATIVE_VERSION}"; \
+    printf '%s\n' "${DECKREC_NATIVE_VERSION}" > "${DECKREC_NATIVE_METADATA_DIR}/version"; \
+    printf 'https://pypi.org/project/%s/%s/\n' "${DECKREC_NATIVE_PACKAGE}" "${DECKREC_NATIVE_VERSION}" > "${DECKREC_NATIVE_METADATA_DIR}/source-url"; \
+    printf 'haruki-%s\n' "${DECKREC_NATIVE_VERSION}" > "${DECKREC_NATIVE_METADATA_DIR}/build-id"; \
+    python -c 'import importlib.metadata, pathlib, shutil; from sekai_deck_recommend_cpp import DeckRecommendOptions, SekaiDeckRecommend; assert hasattr(SekaiDeckRecommend, "get_world_bloom_support_cards"), "Haruki原生包缺少WL3能力"; opts = DeckRecommendOptions(); opts.algorithm = "xbb"; assert opts.algorithm == "xbb", "Haruki原生包缺少xbb算法"; dist = importlib.metadata.distribution("haruki-sekai-deck-recommend-cpp"); matches = [pathlib.Path(dist.locate_file(f)) for f in (dist.files or ()) if f.name.upper().startswith("LICENSE")]; matches and matches[0].is_file() and shutil.copyfile(matches[0], "/usr/local/share/licenses/haruki-sekai-deck-recommend-cpp/LICENSE")'
 
 FROM runtime-base AS runtime
 
