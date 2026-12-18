@@ -22,8 +22,8 @@ import aiohttp
 
 # ================================ 查询参数 ================================ #
 
-def parse_saying_query(args: str, mentioned_ids: list[int], default_id: int) -> tuple[int | None, int, str, tuple[str, ...]]:
-    """解析作者、关键词、页码和配色，带引号的内容按关键词处理。"""
+def parse_saying_query(args: str, mentioned_ids: list[int], default_id: int) -> tuple[int | None, int, tuple[str, ...]]:
+    """解析作者、页码和关键词，带引号的内容按关键词处理。"""
     author_ids = list(dict.fromkeys(mentioned_ids))
     if len(author_ids) > 1:
         raise ValueError("请指定一位群友，例如 /查语录 @群友 烤猪")
@@ -34,18 +34,12 @@ def parse_saying_query(args: str, mentioned_ids: list[int], default_id: int) -> 
             try:
                 token = json.loads(token)
             except ValueError:
-                raise ValueError('关键词引号不完整，例如 /查语录 搜索 "深色"') from None
+                raise ValueError('关键词引号不完整，例如 /查语录 搜索 "p2"') from None
         elif token.startswith('“'):
             if not token.endswith('”'):
-                raise ValueError('关键词引号不完整，例如 /查语录 搜索 “深色”')
+                raise ValueError('关键词引号不完整，例如 /查语录 搜索 “p2”')
             token = token[1:-1]
         tokens.append((token, quoted))
-    themes = {"浅色": "light", "深色": "dark"}
-    selected_themes = [token for token, quoted in tokens if not quoted and token in themes]
-    if len(selected_themes) > 1:
-        raise ValueError("请选择一种背景：浅色或深色，例如 /查语录 @群友 深色")
-    theme = themes[selected_themes[0]] if selected_themes else "light"
-    tokens = [(token, quoted) for token, quoted in tokens if quoted or token not in themes]
     page = 1
     # p2/page2 明确表示页码，纯数字仍用于指定 QQ；兼容已经使用的中文页码。
     if tokens and not tokens[-1][1] and (match := re.fullmatch(
@@ -74,22 +68,19 @@ def parse_saying_query(args: str, mentioned_ids: list[int], default_id: int) -> 
     author_id = author_ids[0] if author_ids else None
     if author_id is not None and not 0 < author_id < 2 ** 63:
         raise ValueError("QQ号无效，请指定一位群友")
-    return author_id, page, theme, keywords
+    return author_id, page, keywords
 
 
-def saying_query_command(author_id: int | None, keywords: tuple[str, ...], page: int, theme: str) -> str:
-    """生成保留筛选条件的翻页指令，选项同名关键词使用引号。"""
+def saying_query_command(author_id: int | None, keywords: tuple[str, ...], page: int) -> str:
+    """生成保留筛选条件的翻页指令，与页码格式冲突或含空白的关键词使用引号。"""
     parts = ['/查语录', str(author_id) if author_id is not None else 'all']
     if keywords:
         parts.append('搜索')
         for keyword in keywords:
-            needs_quotes = (keyword in ('浅色', '深色') or
-                            re.fullmatch(r'p(?:age)?\d+|第?\d+页', keyword, re.IGNORECASE) or
+            needs_quotes = (re.fullmatch(r'p(?:age)?\d+|第?\d+页', keyword, re.IGNORECASE) or
                             any(character.isspace() or character in '"\\“”' for character in keyword))
             parts.append(json.dumps(keyword, ensure_ascii=False) if needs_quotes else keyword)
     parts.append(f'p{page}')
-    if theme == 'dark':
-        parts.append('深色')
     return ' '.join(parts)
 
 
@@ -486,18 +477,16 @@ SAYING_ALBUM_COLUMNS = 2
 SAYING_ALBUM_IMAGE_SIZE = (600, 200)
 SAYING_ALBUM_MAX_PAGE_SIZE = 16
 SAYING_ALBUM_JPEG_QUALITY = 90
-SAYING_ALBUM_THEMES = {
-    "light": {
-        "background": (226, 222, 216), "card": (245, 243, 239),
-        "border": (197, 192, 184), "title": (56, 53, 49),
-        "secondary": (117, 111, 103), "number": (94, 87, 77),
-    },
-    "dark": {
-        "background": (54, 54, 57), "card": (39, 39, 42),
-        "border": (78, 78, 82), "title": (237, 235, 231),
-        "secondary": (172, 172, 177), "number": (211, 208, 201),
-    },
-}
+SAYING_ALBUM_BG_PRESET = "sekai.bg_preset.blue"
+SAYING_ALBUM_BG_PADDING = 20
+SAYING_ALBUM_GLASS_COLOR = (255, 255, 255, 100)
+SAYING_ALBUM_GLASS_RADIUS = 10
+SAYING_ALBUM_PAGE_CHIP_COLOR = (255, 255, 255, 155)
+SAYING_ALBUM_INK_PRIMARY = (22, 22, 22, 255)
+SAYING_ALBUM_INK_BODY = (48, 48, 48, 255)
+SAYING_ALBUM_INK_MISSING = (235, 238, 244, 255)
+SAYING_ALBUM_THUMB_RADIUS = 6
+SAYING_ALBUM_THUMB_STROKE = (0, 0, 0, 24)
 
 
 @lru_cache(maxsize=1)
@@ -1371,87 +1360,183 @@ def _wrap_saying_album_text(text: str, font, width: int) -> list[str]:
     return lines
 
 
-def _render_saying_album(entries, author_name: str, author_id: int | None,
-                         total: int, page: int, page_count: int, theme: str = "light",
-                         keywords: tuple[str, ...] = ()) -> Image.Image:
-    """按选定配色生成个人或全群图册，整图缩略展示并提供操作指令。"""
-    # ================================ 图册框架 ================================ #
-    colors = SAYING_ALBUM_THEMES[theme]
-    margin = 24
-    header_height = 96
-    caption_height = 30
-    gap = 20
-    card_padding = 10
-    guide_lines = ["用法：/语录 [编号] ；/查语录 @[目标]"]
-    if page_count > 1:
-        next_page = page + 1 if page < page_count else 1
-        guide_lines.append(f"翻页：{saying_query_command(author_id, keywords, next_page, theme)}")
-    image_width, image_height = SAYING_ALBUM_IMAGE_SIZE
-    card_width = image_width + card_padding * 2
-    card_height = caption_height + image_height + card_padding * 2
-    columns = min(SAYING_ALBUM_COLUMNS, max(1, len(entries)))
-    rows = (len(entries) + columns - 1) // columns
-    width = margin * 2 + columns * card_width + (columns - 1) * gap
-    summary_font = get_font(DEFAULT_FONT, 20)
-    summary = f'匹配 {total} 条　关键词：' + '、'.join(keywords) if keywords else f'本群收录 {total} 条'
-    summary_lines = _wrap_saying_album_text(summary, summary_font, width - margin * 2)
-    header_height += (len(summary_lines) - 1) * 28
-    page_font = get_font(DEFAULT_FONT, 18)
-    page_label = f'{page}/{page_count}'
-    guide_font = get_font(DEFAULT_FONT, 18)
-    guide_width = width - margin * 2 - get_text_width(page_font, page_label) - 24
-    guide_lines = [line for text in guide_lines for line in _wrap_saying_album_text(text, guide_font, guide_width)]
-    footer_height = 36 + len(guide_lines) * 28
-    content_height = rows * card_height + max(0, rows - 1) * gap
-    height = header_height + content_height + footer_height
-    canvas = Image.new("RGB", (width, height), colors["background"])
-    painter = Painter(img=canvas)
-    title_font = get_font(DEFAULT_FONT, 32)
-    if author_id is None:
-        title = "本群语录"
-    else:
-        title = f"{author_name}的语录"
-        while get_text_width(title_font, title) > width - margin * 2 and len(author_name) > 1:
-            author_name = author_name[:-1]
-            title = f"{author_name}…的语录"
-    painter._text(title, (margin, 16), title_font, colors["title"])
-    for index, line in enumerate(summary_lines):
-        painter._text(line, (margin, 60 + index * 28), summary_font, colors['secondary'])
+@lru_cache(maxsize=4)
+def _build_saying_album_thumb_mask(size: tuple[int, int], radius: int, supersample: int = 3) -> Image.Image:
+    """生成并缓存缩略图抗锯齿圆角蒙版，避免每张卡片重复超采样绘制。"""
+    width, height = size
+    scaled_w, scaled_h = width * supersample, height * supersample
+    mask = Image.new("L", (scaled_w, scaled_h), 0)
+    ImageDraw.Draw(mask).rounded_rectangle(
+        (0, 0, scaled_w - 1, scaled_h - 1),
+        radius=radius * supersample,
+        fill=255,
+    )
+    return mask.resize((width, height), Image.Resampling.LANCZOS)
 
-    # ================================ 语录卡片 ================================ #
-    number_font = get_font(DEFAULT_FONT, 22)
-    card_draw = ImageDraw.Draw(canvas)
-    for index, (saying, png) in enumerate(entries):
-        row_index, column = divmod(index, columns)
-        left = margin + column * (card_width + gap)
-        top = header_height + row_index * (card_height + gap)
-        card_draw.rounded_rectangle((left, top, left + card_width - 1, top + card_height - 1),
-                                    radius=14, fill=colors["card"], outline=colors["border"], width=1)
-        painter._text(f"#{saying.number}", (left + card_padding, top + card_padding),
-                      number_font, colors["number"])
-        image_left = left + card_padding
-        image_top = top + card_padding + caption_height
+
+def _prepare_saying_album_thumbs(entries) -> list[Image.Image | None]:
+    """在工作线程中解码首帧并裁剪圆角缩略图，原图缺失或损坏时返回 None。"""
+    thumbs: list[Image.Image | None] = []
+    mask = _build_saying_album_thumb_mask(SAYING_ALBUM_IMAGE_SIZE, SAYING_ALBUM_THUMB_RADIUS)
+    stroke_overlay = Image.new("RGBA", SAYING_ALBUM_IMAGE_SIZE, (0, 0, 0, 0))
+    ImageDraw.Draw(stroke_overlay).rounded_rectangle(
+        (0, 0, SAYING_ALBUM_IMAGE_SIZE[0] - 1, SAYING_ALBUM_IMAGE_SIZE[1] - 1),
+        radius=SAYING_ALBUM_THUMB_RADIUS,
+        outline=SAYING_ALBUM_THUMB_STROKE,
+        width=1,
+    )
+    for _, png in entries:
+        if png is None:
+            thumbs.append(None)
+            continue
         try:
-            if png is None:
-                raise FileNotFoundError()
             with Image.open(io.BytesIO(png)) as image:
                 # 图册展示等比首帧缩略图，单张调用发送保存的 PNG 或 GIF。
                 if image.size != SAYING_CANVAS_SIZE:
                     raise ValueError("语录图片尺寸不匹配")
-                with image.resize(SAYING_ALBUM_IMAGE_SIZE, Image.Resampling.LANCZOS) as thumbnail:
-                    canvas.paste(thumbnail, (image_left, image_top))
+                thumb = image.resize(SAYING_ALBUM_IMAGE_SIZE, Image.Resampling.LANCZOS).convert("RGBA")
         except (OSError, ValueError):
-            painter._text("原图已丢失或损坏", (image_left + 20, image_top + 80),
-                          get_font(DEFAULT_FONT, 24), colors["secondary"])
+            thumbs.append(None)
+            continue
+        thumb.putalpha(mask)
+        thumb.alpha_composite(stroke_overlay)
+        thumbs.append(thumb)
+    return thumbs
 
-    # ================================ 查询引导 ================================ #
-    for index, line in enumerate(guide_lines):
-        painter._text(line, (margin, header_height + content_height + 18 + index * 28),
-                      guide_font, colors["secondary"])
-    page_position = (width - margin - get_text_width(page_font, page_label),
-                     header_height + content_height + 18 + (len(guide_lines) - 1) * 28)
-    painter._text(page_label, page_position, page_font, colors["secondary"])
+
+def _get_saying_album_bg(dt: datetime | None = None) -> WidgetBg:
+    """获取图册底图，复用项目昼夜碎片预设，配置文件缺失时回退冷蓝渐变。"""
+    preset_path = Path(CONFIG_DIR) / f"{SAYING_ALBUM_BG_PRESET.replace('.', '/')}.yaml"
+    if preset_path.is_file():
+        try:
+            if Config(SAYING_ALBUM_BG_PRESET).get('presets'):
+                return RandomTriangleBg(SAYING_ALBUM_BG_PRESET, dt=dt)
+        except Exception:
+            pass
+    return FillBg(LinearGradient((168, 206, 245, 255), (222, 238, 252, 255), (1, 0), (0, 1)))
+
+
+def _saying_album_text_style(size: int, bold: bool = False, color=SAYING_ALBUM_INK_PRIMARY) -> TextStyle:
+    return TextStyle(DEFAULT_BOLD_FONT if bold else DEFAULT_FONT, size, color)
+
+
+def _build_saying_album_canvas(entries, thumbs: list[Image.Image | None],
+                               author_name: str, author_id: int | None,
+                               total: int, page: int, page_count: int,
+                               keywords: tuple[str, ...] = (),
+                               *, dt: datetime | None = None) -> Canvas:
+    """按原生毛玻璃两层组件结构拼装语录图册画布。"""
+    image_width, image_height = SAYING_ALBUM_IMAGE_SIZE
+    columns = min(SAYING_ALBUM_COLUMNS, max(1, len(entries)))
+    card_pad_x, card_pad_y = 12, 10
+    card_width = image_width + card_pad_x * 2
+    grid_sep = 14
+    panel_width = columns * card_width + (columns - 1) * grid_sep
+    outer_width = panel_width + 16 * 2
+    header_inner_width = panel_width - 40
+    # TextBox 默认左右各留 2px 内边距，换行宽度额外预留缓冲避免定宽容器溢出。
+    wrap_width = header_inner_width - 8
+
+    title_font = get_font(DEFAULT_BOLD_FONT, 24)
+    summary_font = get_font(DEFAULT_FONT, 16)
+    page_font = get_font(DEFAULT_BOLD_FONT, 16)
+    page_text = f"第 {page} / {page_count} 页"
+    page_chip_width = get_text_width(page_font, page_text) + 28
+
+    if author_id is None:
+        title = "本群语录"
+    else:
+        clean_name = _normalize_saying_newlines(author_name).replace("\n", " ").strip() or "群友"
+        title = f"{clean_name}的语录"
+        max_title_width = max(120, wrap_width - page_chip_width - 16)
+        while get_text_width(title_font, title) > max_title_width and len(clean_name) > 1:
+            clean_name = clean_name[:-1]
+            title = f"{clean_name}…的语录"
+
+    summary = f"匹配 {total} 条　关键词：{'、'.join(keywords)}" if keywords else f"共收录 {total} 条"
+    inline_summary = (
+        not keywords
+        and get_text_width(title_font, title) + 14 + get_text_width(summary_font, summary) + page_chip_width + 20
+        <= wrap_width
+    )
+
+    guide_parts = ["用法：/语录 [编号]　/查语录 @[目标]"]
+    if page_count > 1:
+        next_page = page + 1 if page < page_count else 1
+        guide_parts.append(f"翻页：{saying_query_command(author_id, keywords, next_page)}")
+    guide_text = "　　".join(guide_parts)
+    if get_text_width(summary_font, guide_text) <= wrap_width:
+        guide_lines = [guide_text]
+    else:
+        guide_lines = [
+            line
+            for part in guide_parts
+            for line in _wrap_saying_album_text(part, summary_font, wrap_width)
+        ]
+
+    glass_bg = RoundRectBg(SAYING_ALBUM_GLASS_COLOR, SAYING_ALBUM_GLASS_RADIUS, blurglass=True)
+    page_chip_bg = RoundRectBg(SAYING_ALBUM_PAGE_CHIP_COLOR, 8)
+    missing_bg = RoundRectBg((22, 22, 22, 180), SAYING_ALBUM_THUMB_RADIUS)
+
+    with Canvas(bg=_get_saying_album_bg(dt=dt)).set_padding(SAYING_ALBUM_BG_PADDING) as canvas:
+        with VSplit().set_w(outer_width).set_padding(16).set_sep(16).set_item_align('l').set_bg(glass_bg):
+            # 顶栏毛玻璃面板
+            with VSplit().set_w(panel_width).set_padding((20, 14)).set_sep(6).set_item_align('l').set_bg(glass_bg):
+                with Frame().set_size((header_inner_width, 34)).set_content_align('l'):
+                    with HSplit().set_sep(14).set_item_align('b'):
+                        TextBox(title, _saying_album_text_style(24, bold=True))
+                        if inline_summary:
+                            TextBox(summary, _saying_album_text_style(16, color=SAYING_ALBUM_INK_BODY))
+                    with Frame().set_size((header_inner_width, 34)).set_content_align('r'):
+                        with HSplit().set_padding((12, 4)).set_item_align('c').set_bg(page_chip_bg):
+                            TextBox(page_text, _saying_album_text_style(16, bold=True, color=SAYING_ALBUM_INK_BODY))
+                if not inline_summary:
+                    for line in _wrap_saying_album_text(summary, summary_font, wrap_width):
+                        TextBox(line, _saying_album_text_style(16, color=SAYING_ALBUM_INK_BODY))
+
+            # 独立毛玻璃语录卡片网格
+            with VSplit().set_w(panel_width).set_sep(grid_sep).set_item_align('l'):
+                for row_start in range(0, len(entries), columns):
+                    with HSplit().set_w(panel_width).set_sep(grid_sep).set_item_align('lt'):
+                        for idx in range(row_start, min(row_start + columns, len(entries))):
+                            saying = entries[idx][0]
+                            thumb = thumbs[idx]
+                            with VSplit().set_w(card_width).set_padding((card_pad_x, card_pad_y)).set_sep(8).set_item_align('l').set_bg(glass_bg):
+                                with Frame().set_size((image_width, 26)).set_content_align('l'):
+                                    TextBox(f"#{saying.number}", _saying_album_text_style(18, bold=True))
+                                if thumb is not None:
+                                    ImageBox(thumb, size=(image_width, image_height), use_alphablend=True)
+                                else:
+                                    with Frame().set_size((image_width, image_height)).set_content_align('c').set_bg(missing_bg):
+                                        TextBox("原图已丢失或损坏", _saying_album_text_style(20, color=SAYING_ALBUM_INK_MISSING))
+
+            # 独立毛玻璃操作引导底栏
+            with VSplit().set_w(panel_width).set_padding((20, 14)).set_sep(6).set_item_align('l').set_bg(glass_bg):
+                for line in guide_lines:
+                    TextBox(line, _saying_album_text_style(16, color=SAYING_ALBUM_INK_BODY))
+
     return canvas
+
+
+async def _render_saying_album(entries, author_name: str, author_id: int | None,
+                               total: int, page: int, page_count: int,
+                               keywords: tuple[str, ...] = (),
+                               *, dt: datetime | None = None) -> Image.Image:
+    """生成个人或全群毛玻璃语录图册，返回可供 JPEG 编码的 RGB 图片。"""
+    thumbs = await run_in_pool(_prepare_saying_album_thumbs, entries)
+    try:
+        canvas = _build_saying_album_canvas(
+            entries, thumbs, author_name, author_id, total, page, page_count, keywords, dt=dt,
+        )
+        rendered = await canvas.get_img()
+    finally:
+        for thumb in thumbs:
+            if thumb is not None:
+                thumb.close()
+    try:
+        return await run_in_pool(rendered.convert, "RGB")
+    finally:
+        rendered.close()
 
 
 async def _get_saying_image_cq(data: bytes, extension: str = "png") -> str:
@@ -1659,7 +1744,7 @@ async def _handle_query_sayings(ctx: HandlerContext):
                 raise ReplyException("请 @ 一位群友，不支持 @全体成员")
             mentioned_ids.append(int(value))
     try:
-        author_id, page, theme, keywords = parse_saying_query(ctx.get_args(), mentioned_ids, ctx.user_id)
+        author_id, page, keywords = parse_saying_query(ctx.get_args(), mentioned_ids, ctx.user_id)
         # 双列图册每页最多 16 条，通过分页约束输出高度与内存占用。
         settings = await run_in_pool(_get_saying_settings)
         entries, total, page_count = await saying_store.list_page(
@@ -1672,8 +1757,8 @@ async def _handle_query_sayings(ctx: HandlerContext):
         if author_id is None:
             raise ReplyException("本群还没有收录的语录，回复消息发送 /语录 即可收录")
         raise ReplyException("这位群友在本群还没有收录的语录")
-    image = await run_in_pool(_render_saying_album, entries, entries[0][0].nickname,
-                              author_id, total, page, page_count, theme, keywords)
+    image = await _render_saying_album(entries, entries[0][0].nickname,
+                                       author_id, total, page, page_count, keywords)
     try:
         jpeg = await run_in_pool(_encode_saying_album, image)
     finally:
