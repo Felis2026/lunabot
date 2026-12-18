@@ -980,7 +980,22 @@ def _get_layout_run_font(font: Font, run: InlineTextLayoutRun) -> Font:
     return get_font(font_name, font.size, variation_name)
 
 
+# Pillow 13（libraqm 0.11+）在单行测量与绘制中遇到段分隔符会抛出 raqm_layout() failed。
+SINGLE_LINE_DISALLOWED_SEPARATORS = "\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
+_SINGLE_LINE_STRIP_TABLE = str.maketrans("", "", SINGLE_LINE_DISALLOWED_SEPARATORS)
+
+
+def _sanitize_single_line_text(text: str) -> str:
+    """剔除单行文本排版不允许的段分隔符，避免触发 Pillow 13 下的 raqm 异常。"""
+    if not text:
+        return ""
+    return text.translate(_SINGLE_LINE_STRIP_TABLE)
+
+
 def _get_text_bbox_ls(font: Font, text: str) -> Tuple[float, float, float, float]:
+    text = _sanitize_single_line_text(text)
+    if not text:
+        return 0.0, 0.0, 0.0, 0.0
     try:
         bbox = font.getbbox(text, anchor='ls')
         return bbox[0], bbox[1], bbox[2], bbox[3]
@@ -1000,6 +1015,9 @@ def _get_emoji_position_offset(font: Font) -> Position:
 
 
 def _get_inline_text_metrics(font: Font, text: str) -> Tuple[float, Tuple[float, float, float, float]]:
+    text = _sanitize_single_line_text(text)
+    if not text:
+        return 0.0, (0.0, 0.0, 0.0, 0.0)
     advance_total = 0.0
     min_x = min_y = max_x = max_y = 0.0
     has_bbox = False
@@ -1046,6 +1064,7 @@ def has_emoji(text: str) -> bool:
 
 
 def get_text_size(font: Font, text: str) -> Size:
+    text = _sanitize_single_line_text(text)
     if not text:
         return (0, 0)
     if _text_requires_inline_layout(font, text):
@@ -1056,6 +1075,7 @@ def get_text_size(font: Font, text: str) -> Size:
 
 
 def get_text_width(font: Font, text: str) -> int:
+    text = _sanitize_single_line_text(text)
     if not text:
         return 0
     if _text_requires_inline_layout(font, text):
@@ -1065,6 +1085,9 @@ def get_text_width(font: Font, text: str) -> int:
 
 
 def get_text_offset(font: Font, text: str) -> Position:
+    text = _sanitize_single_line_text(text)
+    if not text:
+        return (0, 0)
     if _text_requires_inline_layout(font, text):
         _, (min_x, min_y, _, _) = _get_inline_text_metrics(font, text)
         return math.floor(min_x), math.floor(min_y)
@@ -1309,6 +1332,9 @@ class Painter:
         fill: Color = BLACK,
         align: str = "left"
     ):
+        text = _sanitize_single_line_text(text)
+        if not text:
+            return self
         std_size = get_font_std_size(font)
         text_offset = (0, -std_size[1])
         pos = (pos[0] - text_offset[0] + self.offset[0], pos[1] - text_offset[1] + self.offset[1])
@@ -1817,6 +1843,10 @@ class Painter:
 
         if isinstance(font, FontDesc):
             font = get_font(font.path, font.size)
+
+        text = _sanitize_single_line_text(text)
+        if not text:
+            return self
 
         if isinstance(fill, LinearGradient):
             gradient = fill
