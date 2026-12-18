@@ -597,10 +597,24 @@ def _layout_saying_quote_at_size(
     return font, lines, line_height, overflow
 
 
+_SAYING_SINGLE_LINE_STRIP_TABLE = str.maketrans("", "", "\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
+
+
+def _normalize_saying_newlines(text: str) -> str:
+    """将各类换行和段分隔符统一为 \\n，保留原文换行结构。"""
+    return (
+        text.replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .replace("\x85", "\n")
+        .replace("\u2028", "\n")
+        .replace("\u2029", "\n")
+    )
+
+
 def _fit_saying_quote(text: str):
     """选择可读字号，超出最小字号容量的文本以省略号收尾。"""
 
-    normalized_text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    normalized_text = _normalize_saying_newlines(text).strip()
     input_limited = len(normalized_text) > SAYING_MAX_INPUT_CHARS
     if input_limited:
         # 输出区域只有数行，先限制解析量可阻止零宽字符或交替字体制造超大 run 列表。
@@ -646,7 +660,11 @@ def _fit_saying_quote(text: str):
 def _fit_saying_author(author: str):
     """将过长署名缩小到头像右侧的可用宽度。"""
 
-    author_text = f"— {author.strip()}"
+    # 署名固定单行显示，折叠群名片内可能夹带的换行符避免触发 Pillow 13 排版异常。
+    cleaned_author = " ".join(
+        part.strip() for part in _normalize_saying_newlines(author).split("\n") if part.strip()
+    )
+    author_text = f"— {cleaned_author}"
     max_width = SAYING_TEXT_RIGHT - SAYING_TEXT_LEFT
     low, high = 24, SAYING_AUTHOR_FONT_SIZE
     best_font = get_font(DEFAULT_FONT, low)
@@ -992,12 +1010,15 @@ def _prepare_saying_units(segments):
             fields = {'text': '@' + fields['display_name']}
             kind = 'text'
         if kind == 'text':
-            text = fields['text']
+            text = _normalize_saying_newlines(fields['text'])
             if not text.strip() and '\n' not in text:
                 continue
             for unit_text, _ in get_inline_text_layout_units(text):
-                units.append({'type': 'text', 'text': unit_text, 'height': LINE_HEIGHT,
-                              'width': get_text_width(font, unit_text)})
+                if unit_text == '\n':
+                    units.append({'type': 'text', 'text': '\n', 'height': LINE_HEIGHT, 'width': 0})
+                else:
+                    units.append({'type': 'text', 'text': unit_text, 'height': LINE_HEIGHT,
+                                  'width': get_text_width(font, unit_text)})
         elif kind in ('image', 'sticker', 'emoji'):
             media = fields['_media']
             image = media.first.copy()
@@ -1064,7 +1085,8 @@ def _fit_saying_image_rows(units):
         for unit in units:
             candidate = dict(unit)
             if unit['type'] == 'text':
-                candidate['width'] = get_text_width(font, unit['text'])
+                # 换行单元仅用于切分新行，不送入字体量宽，兼容 Pillow 13 严格单段规则。
+                candidate['width'] = 0 if unit['text'] == '\n' else get_text_width(font, unit['text'])
                 candidate['height'] = line_height
             elif unit['inline']:
                 image = unit['image']
@@ -1140,7 +1162,8 @@ def _render_rich_saying(avatar, author, segments):
                 original = block['image']
                 if block['inline']:
                     # 透明边距已裁掉，按实际字形中心对齐，避免图形因基线和留白而上浮。
-                    glyph_bounds = font.getbbox(row_text or '哇', anchor='ls')
+                    safe_row_text = row_text.translate(_SAYING_SINGLE_LINE_STRIP_TABLE)
+                    glyph_bounds = font.getbbox(safe_row_text or '哇', anchor='ls')
                     glyph_center = text_top + get_font_std_size(font)[1] + (
                         glyph_bounds[1] + glyph_bounds[3]) / 2
                     top = round(glyph_center - block['height'] / 2)
@@ -1332,7 +1355,7 @@ def _get_saying_settings() -> dict:
 def _wrap_saying_album_text(text: str, font, width: int) -> list[str]:
     """按实际字宽换行，保留搜索条件和翻页指令的完整文字。"""
     lines = []
-    for paragraph in text.split('\n'):
+    for paragraph in _normalize_saying_newlines(text).split('\n'):
         if not paragraph:
             lines.append('')
         while paragraph:

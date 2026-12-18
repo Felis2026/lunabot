@@ -1313,7 +1313,15 @@ class TextBox(Widget):
 
     def _get_lines(self):
         font = self._get_pil_font()
-        lines = self.text.split('\n')  
+        # 统一归一化各类换行符后再拆行，避免行尾残留 \r 或段分隔符导致方框或 Pillow 13 排版异常。
+        normalized = (
+            self.text.replace('\r\n', '\n')
+            .replace('\r', '\n')
+            .replace('\x85', '\n')
+            .replace('\u2028', '\n')
+            .replace('\u2029', '\n')
+        )
+        lines = normalized.split('\n')
         clipped_lines = []
         # 对文本中原本包含的每一行进行处理
         for line in lines:
