@@ -1,5 +1,8 @@
 from typing import Union, Tuple, List, Optional, Callable
 from PIL import Image, ImageFilter, ImageEnhance
+from datetime import datetime
+from pathlib import Path
+import math
 import threading
 import contextvars
 from dataclasses import dataclass
@@ -7,6 +10,7 @@ from copy import deepcopy
 
 from ..common.config import *
 from .painter import *
+from .painter import _text_requires_inline_layout
 
 
 DEFAULT_PADDING = 0
@@ -1129,7 +1133,7 @@ class TextStyle:
 
 
 class TextBox(Widget):
-    def __init__(self, text: str = '', style: TextStyle = None, line_count=None, line_sep=2, wrap=True, overflow='shrink', use_real_line_count=False):
+    def __init__(self, text: str = '', style: TextStyle = None, line_count=None, line_sep=2, wrap=True, overflow='shrink', use_real_line_count=False, optical_center: bool = False):
         """
         overflow: 'shrink', 'clip'
         """
@@ -1142,6 +1146,7 @@ class TextBox(Widget):
         assert overflow in ('shrink', 'clip')
         self.overflow = overflow
         self.use_real_line_count = use_real_line_count
+        self.optical_center = optical_center
         self.text_offset_x = 0
         self.text_offset_y = 0
 
@@ -1179,6 +1184,40 @@ class TextBox(Widget):
         self.text_offset_x = offset[0]
         self.text_offset_y = offset[1]
         return self
+
+    def set_optical_center(self, enabled: bool = True):
+        """开启单行文本的水平与垂直光学居中，不影响默认关闭的已有调用。"""
+        self.optical_center = enabled
+        return self
+
+    def _get_optical_offset(self, font, line: str) -> Tuple[int, int]:
+        """按无下伸基准字符计算单行垂直光学偏移，并扣除普通文本左侧多余字承空白。"""
+        if not line:
+            return (0, 0)
+        std_h = get_font_std_size(font)[1]
+        if any(ord(ch) > 127 for ch in line):
+            ref = '中汉'
+        elif any('a' <= ch <= 'z' for ch in line):
+            ref = 'Hx'
+        else:
+            ref = 'H0'
+        try:
+            ref_bbox = font.getbbox(ref, anchor='ls')
+        except TypeError:
+            ref_bbox = None
+        dy = 0
+        if ref_bbox:
+            glyph_mid = std_h + (ref_bbox[1] + ref_bbox[3]) / 2.0
+            dy = int(math.floor(self.style.size / 2.0 - glyph_mid + 0.5))
+        dx = 0
+        if not _text_requires_inline_layout(font, line):
+            try:
+                line_bbox = font.getbbox(line, anchor='ls')
+            except TypeError:
+                line_bbox = None
+            if line_bbox:
+                dx = -int(round(line_bbox[0]))
+        return (dx, dy)
 
     def _get_pil_font(self):
         return get_font(self.style.font, self.style.size)
@@ -1394,6 +1433,10 @@ class TextBox(Widget):
                 x += p.w - lw
             elif self.content_halign == 'c':
                 x += (p.w - lw) // 2
+            if self.optical_center and len(lines) == 1:
+                opt_dx, opt_dy = self._get_optical_offset(font, line)
+                x += opt_dx
+                y += opt_dy
             x += self.text_offset_x
             y += self.text_offset_y
             p.move_region((x, y), (lw, self.style.size))
@@ -1578,4 +1621,91 @@ def colored_text_box(s: str, style: TextStyle, padding=2, **text_box_kargs) -> H
                 if color is not None: color_style.color = color
                 TextBox(text, style=color_style, **text_box_kargs).set_padding(0)
     return hs
+
+
+DEFAULT_DAYLIGHT_BG_PRESET = "sekai.bg_preset.blue"
+DEFAULT_DAYLIGHT_FALLBACK_C1 = (168, 206, 245, 255)
+DEFAULT_DAYLIGHT_FALLBACK_C2 = (222, 238, 252, 255)
+DEFAULT_PILL_BG_COLOR = (255, 255, 255, 155)
+DEFAULT_PILL_TEXT_COLOR = (48, 48, 48, 255)
+
+
+def get_daylight_bg(preset: str = DEFAULT_DAYLIGHT_BG_PRESET, dt: Optional[datetime] = None) -> WidgetBg:
+    """获取项目昼夜碎片底纹，配置文件缺失或未配置预设时回退冷蓝渐变。"""
+    preset_path = Path(CONFIG_DIR) / f"{preset.replace('.', '/')}.yaml"
+    if preset_path.is_file():
+        try:
+            if Config(preset).get('presets'):
+                return RandomTriangleBg(preset, dt=dt)
+        except Exception:
+            pass
+    return FillBg(LinearGradient(DEFAULT_DAYLIGHT_FALLBACK_C1, DEFAULT_DAYLIGHT_FALLBACK_C2, (1, 0), (0, 1)))
+
+
+def pill_badge(
+    text: str,
+    *,
+    size: int = 14,
+    bold: bool = True,
+    color: Color = DEFAULT_PILL_TEXT_COLOR,
+    bg: Optional[WidgetBg] = None,
+    bg_color: Color = DEFAULT_PILL_BG_COLOR,
+    radius: int = 8,
+    padding: Union[int, Tuple[int, int]] = (10, 4),
+    icon: Optional[Image.Image] = None,
+    icon_size: Union[int, Tuple[int, int]] = 16,
+    dot_color: Optional[Color] = None,
+    dot_size: int = 10,
+    sep: int = 5,
+) -> HSplit:
+    """构建光学居中的圆角气泡胶囊，可选左侧图标或色点标记。"""
+    pill_bg = bg if bg is not None else RoundRectBg(bg_color, radius)
+    style = TextStyle(DEFAULT_BOLD_FONT if bold else DEFAULT_FONT, size, color)
+    with HSplit().set_padding(padding).set_sep(sep).set_item_align('c').set_content_align('c').set_bg(pill_bg) as hs:
+        if icon is not None:
+            ico_sz = (icon_size, icon_size) if isinstance(icon_size, int) else icon_size
+            ImageBox(icon, size=ico_sz, use_alphablend=True)
+        elif dot_color is not None:
+            Spacer(dot_size, dot_size).set_bg(RoundRectBg(dot_color, dot_size // 2))
+        TextBox(text, style, optical_center=True)
+    return hs
+
+
+def wrap_text_by_width(
+    text: str,
+    font,
+    width: int,
+    max_lines: Optional[int] = None,
+) -> List[str]:
+    """按实际像素宽度拆行，超出行数上限时在末行末尾补省略号。"""
+    normalized = (
+        text.replace('\r\n', '\n')
+        .replace('\r', '\n')
+        .replace('\x85', '\n')
+        .replace('\u2028', '\n')
+        .replace('\u2029', '\n')
+    )
+    lines: List[str] = []
+    for paragraph in normalized.split('\n'):
+        if not paragraph:
+            lines.append('')
+            continue
+        while paragraph:
+            lower, upper = 1, len(paragraph)
+            while lower < upper:
+                middle = (lower + upper + 1) // 2
+                if get_text_width(font, paragraph[:middle]) <= width:
+                    lower = middle
+                else:
+                    upper = middle - 1
+            lines.append(paragraph[:lower])
+            paragraph = paragraph[lower:]
+    if max_lines is None or len(lines) <= max_lines:
+        return lines
+    kept = lines[:max_lines]
+    last = kept[-1]
+    while len(last) > 1 and get_text_width(font, last + '…') > width:
+        last = last[:-1]
+    kept[-1] = last + '…'
+    return kept
 

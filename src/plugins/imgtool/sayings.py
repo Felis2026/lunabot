@@ -487,6 +487,8 @@ SAYING_ALBUM_INK_BODY = (48, 48, 48, 255)
 SAYING_ALBUM_INK_MISSING = (235, 238, 244, 255)
 SAYING_ALBUM_THUMB_RADIUS = 6
 SAYING_ALBUM_THUMB_STROKE = (0, 0, 0, 24)
+SAYING_ALBUM_GIF_BADGE_BG = (222, 239, 255, 220)
+SAYING_ALBUM_GIF_BADGE_INK = (15, 102, 189, 255)
 
 
 @lru_cache(maxsize=1)
@@ -1360,31 +1362,9 @@ def _wrap_saying_album_text(text: str, font, width: int) -> list[str]:
     return lines
 
 
-@lru_cache(maxsize=4)
-def _build_saying_album_thumb_mask(size: tuple[int, int], radius: int, supersample: int = 3) -> Image.Image:
-    """生成并缓存缩略图抗锯齿圆角蒙版，避免每张卡片重复超采样绘制。"""
-    width, height = size
-    scaled_w, scaled_h = width * supersample, height * supersample
-    mask = Image.new("L", (scaled_w, scaled_h), 0)
-    ImageDraw.Draw(mask).rounded_rectangle(
-        (0, 0, scaled_w - 1, scaled_h - 1),
-        radius=radius * supersample,
-        fill=255,
-    )
-    return mask.resize((width, height), Image.Resampling.LANCZOS)
-
-
 def _prepare_saying_album_thumbs(entries) -> list[Image.Image | None]:
     """在工作线程中解码首帧并裁剪圆角缩略图，原图缺失或损坏时返回 None。"""
     thumbs: list[Image.Image | None] = []
-    mask = _build_saying_album_thumb_mask(SAYING_ALBUM_IMAGE_SIZE, SAYING_ALBUM_THUMB_RADIUS)
-    stroke_overlay = Image.new("RGBA", SAYING_ALBUM_IMAGE_SIZE, (0, 0, 0, 0))
-    ImageDraw.Draw(stroke_overlay).rounded_rectangle(
-        (0, 0, SAYING_ALBUM_IMAGE_SIZE[0] - 1, SAYING_ALBUM_IMAGE_SIZE[1] - 1),
-        radius=SAYING_ALBUM_THUMB_RADIUS,
-        outline=SAYING_ALBUM_THUMB_STROKE,
-        width=1,
-    )
     for _, png in entries:
         if png is None:
             thumbs.append(None)
@@ -1394,26 +1374,17 @@ def _prepare_saying_album_thumbs(entries) -> list[Image.Image | None]:
                 # 图册展示等比首帧缩略图，单张调用发送保存的 PNG 或 GIF。
                 if image.size != SAYING_CANVAS_SIZE:
                     raise ValueError("语录图片尺寸不匹配")
-                thumb = image.resize(SAYING_ALBUM_IMAGE_SIZE, Image.Resampling.LANCZOS).convert("RGBA")
+                thumb = round_image_with_stroke(
+                    image,
+                    size=SAYING_ALBUM_IMAGE_SIZE,
+                    radius=SAYING_ALBUM_THUMB_RADIUS,
+                    stroke_color=SAYING_ALBUM_THUMB_STROKE,
+                )
         except (OSError, ValueError):
             thumbs.append(None)
             continue
-        thumb.putalpha(mask)
-        thumb.alpha_composite(stroke_overlay)
         thumbs.append(thumb)
     return thumbs
-
-
-def _get_saying_album_bg(dt: datetime | None = None) -> WidgetBg:
-    """获取图册底图，复用项目昼夜碎片预设，配置文件缺失时回退冷蓝渐变。"""
-    preset_path = Path(CONFIG_DIR) / f"{SAYING_ALBUM_BG_PRESET.replace('.', '/')}.yaml"
-    if preset_path.is_file():
-        try:
-            if Config(SAYING_ALBUM_BG_PRESET).get('presets'):
-                return RandomTriangleBg(SAYING_ALBUM_BG_PRESET, dt=dt)
-        except Exception:
-            pass
-    return FillBg(LinearGradient((168, 206, 245, 255), (222, 238, 252, 255), (1, 0), (0, 1)))
 
 
 def _saying_album_text_style(size: int, bold: bool = False, color=SAYING_ALBUM_INK_PRIMARY) -> TextStyle:
@@ -1476,9 +1447,10 @@ def _build_saying_album_canvas(entries, thumbs: list[Image.Image | None],
 
     glass_bg = RoundRectBg(SAYING_ALBUM_GLASS_COLOR, SAYING_ALBUM_GLASS_RADIUS, blurglass=True)
     page_chip_bg = RoundRectBg(SAYING_ALBUM_PAGE_CHIP_COLOR, 8)
+    gif_badge_bg = RoundRectBg(SAYING_ALBUM_GIF_BADGE_BG, 6)
     missing_bg = RoundRectBg((22, 22, 22, 180), SAYING_ALBUM_THUMB_RADIUS)
 
-    with Canvas(bg=_get_saying_album_bg(dt=dt)).set_padding(SAYING_ALBUM_BG_PADDING) as canvas:
+    with Canvas(bg=get_daylight_bg(SAYING_ALBUM_BG_PRESET, dt=dt)).set_padding(SAYING_ALBUM_BG_PADDING) as canvas:
         with VSplit().set_w(outer_width).set_padding(16).set_sep(16).set_item_align('l').set_bg(glass_bg):
             # 顶栏毛玻璃面板
             with VSplit().set_w(panel_width).set_padding((20, 14)).set_sep(6).set_item_align('l').set_bg(glass_bg):
@@ -1488,8 +1460,14 @@ def _build_saying_album_canvas(entries, thumbs: list[Image.Image | None],
                         if inline_summary:
                             TextBox(summary, _saying_album_text_style(16, color=SAYING_ALBUM_INK_BODY))
                     with Frame().set_size((header_inner_width, 34)).set_content_align('r'):
-                        with HSplit().set_padding((12, 4)).set_item_align('c').set_bg(page_chip_bg):
-                            TextBox(page_text, _saying_album_text_style(16, bold=True, color=SAYING_ALBUM_INK_BODY))
+                        pill_badge(
+                            page_text,
+                            size=16,
+                            bold=True,
+                            color=SAYING_ALBUM_INK_BODY,
+                            bg=page_chip_bg,
+                            padding=(12, 4),
+                        )
                 if not inline_summary:
                     for line in _wrap_saying_album_text(summary, summary_font, wrap_width):
                         TextBox(line, _saying_album_text_style(16, color=SAYING_ALBUM_INK_BODY))
@@ -1504,6 +1482,16 @@ def _build_saying_album_canvas(entries, thumbs: list[Image.Image | None],
                             with VSplit().set_w(card_width).set_padding((card_pad_x, card_pad_y)).set_sep(8).set_item_align('l').set_bg(glass_bg):
                                 with Frame().set_size((image_width, 26)).set_content_align('l'):
                                     TextBox(f"#{saying.number}", _saying_album_text_style(18, bold=True))
+                                    if saying.extension.lower() == "gif":
+                                        with Frame().set_size((image_width, 26)).set_content_align('r'):
+                                            pill_badge(
+                                                "GIF",
+                                                size=12,
+                                                bold=True,
+                                                color=SAYING_ALBUM_GIF_BADGE_INK,
+                                                bg=gif_badge_bg,
+                                                padding=(8, 2),
+                                            )
                                 if thumb is not None:
                                     ImageBox(thumb, size=(image_width, image_height), use_alphablend=True)
                                 else:

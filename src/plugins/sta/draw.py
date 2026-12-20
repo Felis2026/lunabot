@@ -1,13 +1,19 @@
-from matplotlib import pyplot as plt
+"""群聊消息统计、词云与活跃趋势的绘图模块。"""
+
 from datetime import datetime, timedelta
-import matplotlib.dates as mdates
-import matplotlib
+import io
+import math
+from pathlib import Path
+from typing import Optional
+
 import jieba
 import jieba.posseg as pseg
+import matplotlib
+import matplotlib.dates as mdates
+from matplotlib import pyplot as plt
+from PIL import Image, ImageDraw
 import wordcloud
-import random
-import colorsys
-import io
+
 from ..utils import *
 
 config = Config("sta")
@@ -17,500 +23,755 @@ file_db = get_file_db("data/sta/db.json", logger)
 FONT_NAME = global_config.get("font.name")
 FONT_PATH = global_config.get("font.path")
 
-plt.switch_backend('agg')
-matplotlib.rcParams['font.family'] = [FONT_NAME]
-matplotlib.rcParams['axes.unicode_minus'] = False   
+plt.switch_backend("agg")
+matplotlib.rcParams["font.family"] = [FONT_NAME]
+matplotlib.rcParams["axes.unicode_minus"] = False
 
+STA_BG_PRESET = "sekai.bg_preset.blue"
+STA_BG_PADDING = 20
+STA_PANEL_WIDTH = 840
+STA_GLASS_OUTER = (255, 255, 255, 100)
+STA_GLASS_CARD = (255, 255, 255, 130)
+STA_GLASS_RADIUS = 10
+STA_CHIP_BG = (255, 255, 255, 155)
+STA_TAG_CHIP_BG = (255, 255, 255, 190)
+STA_WORD_CHIP_BG = (222, 239, 255, 210)
+STA_WORD_CHIP_INK = (20, 96, 176, 255)
+STA_INK_PRIMARY = (22, 22, 22, 255)
+STA_INK_BODY = (48, 48, 48, 255)
+STA_INK_MUTED = (96, 100, 108, 255)
+STA_DIVIDER_COLOR = (0, 0, 0, 22)
 
-def get_colors():
-    cmap = plt.get_cmap('Set3')
-    colors = [cmap(i) for i in range(cmap.N) if i not in [9]]
-    return colors
-
-
-# 获取群聊-日期的主题颜色
-def get_theme_color_info(gid, date):
-    rng = random.Random(f"{gid}-{date}")
-    hue = rng.uniform(0, 1)
-    h1 = (hue + 0.05) % 1.0
-    h2 = (hue - 0.05 + 1.0) % 1.0
-    if rng.random() < 0.5:
-        h1, h2 = h2, h1
-    s, l = 0.85, 0.85
-    c1 = colorsys.hls_to_rgb(h1, l, s)
-    c2 = colorsys.hls_to_rgb(h2, l, s)
-    c1 = [int(255*c) for c in c1] + [255]
-    c2 = [int(255*c) for c in c2] + [255]
-    return {
-        "hue": hue,
-        "colors": [c1, c2],
-        "rng": rng
-    }
-
-# 获取图标配色
-def get_cmap(gid, date, n=10, hue_range=0.2):
-    info = get_theme_color_info(gid, date)
-    hue = info["hue"]
-    ret = []
-    for i in range(n):
-        s, l = 0.8, 0.9
-        if i % 2 == 0:
-            s, l = 0.8, 0.8
-        h_delta = hue_range * (i / n - 0.5)
-        h = (hue + h_delta + 1.0) % 1.0
-        c = colorsys.hls_to_rgb(h, l, s)
-        ret.append(c)
-    return ret
-
-# 饼图Frame控件
-async def get_pie_frame(gid, date_str, recs, topk_user: list[int], topk_name: list[int]) -> Frame:
-    logger.info(f"开始绘制饼图")
-    bot = await aget_group_bot(gid, raise_exc=False)
-
-    # 统计数量
-    topk_user_set = set(topk_user)
-    user_count, user_image_count = Counter(), Counter()
-    other_count, other_image_count = 0, 0
-    other_users = set()
-    for rec in recs:
-        if rec['user_id'] not in topk_user_set:
-            other_count += 1
-            other_users.add(int(rec['user_id']))
-            if has_image(rec['msg']):
-                other_image_count += 1
-        else:
-            user_count.inc(rec['user_id'])
-            if has_image(rec['msg']):
-                user_image_count.inc(rec['user_id'])
-
-    topk_user_count = [user_count.get(user) for user in topk_user]
-    topk_user_image_count = [user_image_count.get(user) for user in topk_user]
-    total_count = sum(topk_user_count) + other_count
-    
-    # 计算其他数量（比例小于多少的用户并入其他）
-    rate_threshold = 0.03
-    while topk_user_count and topk_user_count[-1] / total_count < rate_threshold:
-        other_count += topk_user_count.pop()
-        other_image_count += topk_user_image_count.pop()
-        other_users.add(int(topk_user.pop()))
-        topk_name.pop()
-
-    if other_count > 0:
-        topk_user_count.append(other_count)
-        topk_user_image_count.append(other_image_count)
-        topk_user.append("其他")
-        topk_name.append(f"其他({len(other_users)})")
-    
-    rates = [count/total_count for count in topk_user_count]
-    start_angles, end_angles, cur_angle = [], [], -90
-    for i in range(len(rates)):
-        start_angles.append(cur_angle)
-        end_angles.append(cur_angle - rates[i] * 360)
-        cur_angle -= rates[i] * 360
-
-    canvas_w, canvas_h = 800, 400
-    with Frame().set_size((canvas_w, canvas_h)).set_padding((20, 0)) as frame:
-        cx, cy = int(canvas_w / 2), int(canvas_h / 2)
-        radius = int(canvas_h * 0.8 / 2)
-        cmap = get_cmap(gid, date_str, n=len(topk_user))
-
-        # 绘制饼图扇形
-        for i in range(len(topk_user)):
-            pos, size = (0, 0), (radius * 2, radius * 2)
-            color = tuple([int(255*c) for c in cmap[i]] + [255])
-            p = Painter(Image.new('RGBA', size, TRANSPARENT))
-            p.pieslice(pos, size, end_angles[i], start_angles[i], color, stroke=None, stroke_width=0)
-            img = await p.get()
-            ImageBox(img).set_offset((cx, cy)).set_offset_anchor('c')
-
-        # 添加百分比
-        for i in range(len(topk_user)):
-            if topk_user[i] == "其他" and rates[i] < 0.03 and rates[i - 1] < 0.03:
-                continue
-            mid_angle = (start_angles[i] + end_angles[i]) / 2
-            x = int(cx + radius * 0.6 * math.cos(math.radians(mid_angle)))
-            y = int(cy + radius * 0.6 * math.sin(math.radians(mid_angle)))
-            text1 = f"{int(rates[i]*100+0.5)}%"
-            text2 = f"({topk_user_count[i]})"
-            if abs(x - cx) > abs(y - cy):
-                text = text1 + ' ' + text2
-                line_count = 1
-            else:
-                text = text1 + '\n' + text2
-                line_count = 2
-            TextBox(text, style=TextStyle(size=16, font=DEFAULT_FONT, color=(50, 50, 50, 255)), line_count=line_count).set_offset((x, y)).set_offset_anchor('c')
-
-        # 添加标签
-        for i in range(len(topk_user) - 1, -1, -1):
-            mid_angle = (start_angles[i] + end_angles[i]) / 2
-            x = int(cx + (radius + 20) * math.cos(math.radians(mid_angle)))
-            y = int(cy + (radius + 20) * math.sin(math.radians(mid_angle)))
-            if x >= cx:
-                offset_anchor = 'lt'
-                x -= 20
-                y -= 20
-            else:
-                offset_anchor = 'rb'
-                x += 20
-                y += 20
-            
-            label_bg = RoundRectBg(fill=(255, 255, 255, 50), radius=4, blurglass=True, blurglass_kwargs={ 'blur': 1 })
-            with HSplit().set_offset_anchor(offset_anchor).set_offset((x, y)).set_sep(0) as hs:
-                if topk_user[i] != "其他":
-                    try:
-                        ImageBox(await download_avatar(bot, topk_user[i], circle=True), size=(None, 40))
-                    except:
-                        logger.print_exc(f"获取{topk_user[i]}头像失败")
-                with Frame().set_bg(label_bg).set_padding(5).set_content_align('l'):
-                    color = cmap[i]
-                    h, l, s = colorsys.rgb_to_hls(*color)
-                    r, g, b = colorsys.hls_to_rgb(h, l * 0.7, s)
-                    color = (int(r * 255), int(g * 255), int(b * 255), 255)
-                    TextBox(f"{truncate(topk_name[i], 16)}", TextStyle(DEFAULT_BOLD_FONT, 20, color, use_shadow=True)).set_offset((0, -2))
-                if offset_anchor == 'rb':
-                    hs.items.reverse()
-
-    return frame
-
-# 绘制折线图
-def draw_plot(gid, date_str, ax, recs, interval, topk_user, topk_name):
-    logger.log(f"开始绘制折线图")
-    topk = len(topk_user)
-    cnts = [[0] * int(24*60/interval) for _ in range(topk + 1)]
-    all = [0] * int(24*60/interval)
-    img_all = [0] * int(24*60/interval)
-
-    for rec in recs:
-        time = rec['time']
-        minute = time.hour * 60 + time.minute
-        index = int(minute / interval)
-        if rec['user_id'] in topk_user:
-            cnts[topk_user.index(rec['user_id'])][index] += 1
-        else:
-            cnts[-1][index] += 1
-        all[index] += 1
-        if has_image(rec['msg']):
-            img_all[index] += 1
-
-    x = [datetime.strptime("00:00", "%H:%M") + timedelta(minutes=interval*i) for i in range(int(24*60/interval))]
-
-    ax.bar(x[1:-1], all[1:-1], width=timedelta(minutes=interval), align='edge', color='#bbbbbb', label='消息数')
-    ax.bar(x[1:-1], img_all[1:-1], width=timedelta(minutes=interval), align='edge', color='#dddddd', label='图片消息数')
-
-    # cmap = get_cmap(gid, date_str)
-    # for i in range(0, topk):
-    #     offset = timedelta(minutes=interval) / 2
-    #     tx = [xi + offset for xi in x[1:-1]]
-    #     ax.plot(tx, cnts[i][1:-1], label=topk_name[i], linewidth=0.7, color=cmap[i])
-
-    ax.xaxis.set_major_locator(mdates.HourLocator(interval=1))
-    ax.xaxis.set_major_formatter(mdates.DateFormatter('%k'))
-    plt.xticks(fontsize=8)
-    plt.yticks(fontsize=8)
-    plt.legend(fontsize=8)
+# 兼顾色相区分度与明暗柔和度，末项固定用于“其他”合并扇区。
+STA_PIE_PALETTE = (
+    (78, 148, 224, 255),
+    (114, 179, 240, 255),
+    (82, 184, 178, 255),
+    (124, 134, 224, 255),
+    (235, 168, 92, 255),
+    (146, 198, 136, 255),
+    (228, 132, 156, 255),
+    (165, 142, 218, 255),
+    (168, 178, 192, 255),
+)
+STA_WC_PALETTE = (
+    (28, 78, 168),
+    (38, 108, 196),
+    (56, 134, 206),
+    (76, 120, 170),
+    (92, 112, 144),
+)
 
 last_userwords = []
 jieba_inited = False
 
-# jieba重置（用户词典）
+
+def _sta_text_style(size: int, bold: bool = False, color=STA_INK_PRIMARY) -> TextStyle:
+    return TextStyle(DEFAULT_BOLD_FONT if bold else DEFAULT_FONT, size, color)
+
+
+def _style_bar_axes(ax: plt.Axes, ylabel: str = "消息数") -> None:
+    """统一柱状图坐标轴样式，隐藏上右边框并添加柔和横向网格。"""
+    ax.grid(axis="y", linestyle="--", linewidth=0.6, color="#64748B", alpha=0.25)
+    ax.set_axisbelow(True)
+    for spine in ("top", "right"):
+        ax.spines[spine].set_visible(False)
+    for spine in ("left", "bottom"):
+        ax.spines[spine].set_color("#64748B")
+        ax.spines[spine].set_alpha(0.35)
+        ax.spines[spine].set_linewidth(0.8)
+    ax.tick_params(axis="both", labelsize=9, colors="#334155", length=3)
+    if ylabel:
+        ax.set_ylabel(ylabel, fontsize=9.5, color="#334155")
+
+
+# ================================ 发言分布环形图 ================================ #
+
+def _compute_pie_slices(recs, topk_user: list[int], topk_name: list[str]):
+    """汇总前排成员与合并后的其他成员发言占比，不修改调用方列表。"""
+    users = list(topk_user)
+    names = list(topk_name)
+    topk_set = set(users)
+    user_count = Counter()
+    other_count = 0
+    other_users = set()
+
+    for rec in recs:
+        uid = rec["user_id"]
+        if uid in topk_set:
+            user_count.inc(uid)
+        else:
+            other_count += 1
+            other_users.add(int(uid))
+
+    counts = [user_count.get(u) for u in users]
+    total = sum(counts) + other_count
+    if total <= 0:
+        return [], [], [], [], 0
+
+    rate_threshold = 0.03
+    while counts and counts[-1] / total < rate_threshold:
+        cnt = counts.pop()
+        uid = int(users.pop())
+        names.pop()
+        if cnt > 0:
+            other_count += cnt
+            other_users.add(uid)
+
+    if other_count > 0:
+        counts.append(other_count)
+        users.append("其他")
+        names.append(f"其他({len(other_users)})")
+
+    rates = [c / total for c in counts]
+    return users, names, counts, rates, total
+
+
+def _render_donut_ring(pie_users, pie_rates, radius: int, inner_r: int, supersample: int = 3):
+    """生成抗锯齿环形图与各扇区中点角度，按顺时针自顶部排布。"""
+    diameter = radius * 2
+    scaled = diameter * supersample
+    ring = Image.new("RGBA", (scaled, scaled), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(ring)
+
+    cur_angle = -90.0
+    mid_angles = []
+    for i, rate in enumerate(pie_rates):
+        span = rate * 360.0
+        color = STA_PIE_PALETTE[-1] if pie_users[i] == "其他" else STA_PIE_PALETTE[i % (len(STA_PIE_PALETTE) - 1)]
+        draw.pieslice(
+            (0, 0, scaled - 1, scaled - 1),
+            start=cur_angle,
+            end=cur_angle + span,
+            fill=color,
+            outline=(255, 255, 255, 220),
+            width=2 * supersample,
+        )
+        mid_angles.append(cur_angle + span / 2.0)
+        cur_angle += span
+
+    center = radius * supersample
+    inner_scaled = inner_r * supersample
+    draw.ellipse(
+        (center - inner_scaled, center - inner_scaled, center + inner_scaled, center + inner_scaled),
+        fill=(255, 255, 255, 195),
+    )
+    try:
+        return ring.resize((diameter, diameter), Image.Resampling.LANCZOS), mid_angles
+    finally:
+        ring.close()
+
+
+def _layout_pie_labels(mid_angles: list[float], cx: int, cy: int, radius: int, pie_h: int):
+    """按左右半区分配外圈标签位置并执行纵向防重叠偏移，避免小扇区紧挨碰撞。"""
+    side_items = {"l": [], "r": []}
+    for i, mid in enumerate(mid_angles):
+        rad = math.radians(mid)
+        anchor = "l" if math.cos(rad) >= 0 else "r"
+        lx = int(cx + (radius + 26) * math.cos(rad))
+        ly = int(cy + (radius + 24) * math.sin(rad))
+        side_items[anchor].append([i, lx, ly])
+
+    min_gap = 40
+    min_y, max_y = 22, pie_h - 22
+    placed = []
+    for anchor, items in side_items.items():
+        items.sort(key=lambda it: it[2])
+        for k in range(1, len(items)):
+            if items[k][2] - items[k - 1][2] < min_gap:
+                items[k][2] = items[k - 1][2] + min_gap
+        if items and items[-1][2] > max_y:
+            overflow = items[-1][2] - max_y
+            for it in items:
+                it[2] -= overflow
+        for k in range(len(items) - 2, -1, -1):
+            if items[k + 1][2] - items[k][2] < min_gap:
+                items[k][2] = items[k + 1][2] - min_gap
+        if items and items[0][2] < min_y:
+            shift = min_y - items[0][2]
+            for it in items:
+                it[2] += shift
+        for idx, lx, ly in items:
+            # 贴近 12 点或 6 点方向时横向再推开一点，避免胶囊压在圆环上沿。
+            lx = max(lx, cx + 26) if anchor == "l" else min(lx, cx - 26)
+            placed.append((idx, anchor, lx, int(ly)))
+    return placed
+
+
+async def _fetch_pie_avatars(gid, pie_users) -> dict[int, Optional[Image.Image]]:
+    """预先下载环形图所需头像，获取失败时返回 None 以回退为色点标记。"""
+    bot = await aget_group_bot(gid, raise_exc=False)
+    avatars: dict[int, Optional[Image.Image]] = {}
+    for uid in pie_users:
+        if uid == "其他" or bot is None:
+            continue
+        try:
+            avatars[uid] = await download_avatar(bot, uid, circle=True)
+        except Exception:
+            logger.print_exc(f"获取{uid}头像失败")
+            avatars[uid] = None
+    return avatars
+
+
+def _build_pie_frame(
+    pie_users,
+    pie_names,
+    pie_counts,
+    pie_rates,
+    total_msgs: int,
+    ring_img: Image.Image,
+    mid_angles: list[float],
+    avatars: dict[int, Optional[Image.Image]],
+    *,
+    width: int = STA_PANEL_WIDTH - 40,
+    height: int = 388,
+) -> Frame:
+    """在当前布局容器内构建环形发言分布 Frame，供单日与长周期统计复用。"""
+    cx, cy = width // 2, height // 2 + 6
+    radius, inner_r = 140, 58
+    placed_labels = _layout_pie_labels(mid_angles, cx, cy, radius, height)
+    tag_chip_bg = RoundRectBg(STA_TAG_CHIP_BG, 8)
+
+    with Frame().set_size((width, height)) as frame:
+        ImageBox(ring_img, use_alphablend=True).set_offset((cx, cy)).set_offset_anchor("c")
+        with VSplit().set_sep(2).set_item_align("c").set_offset((cx, cy)).set_offset_anchor("c"):
+            TextBox(f"{total_msgs}", _sta_text_style(22, bold=True))
+            TextBox("总消息", _sta_text_style(12, color=STA_INK_MUTED))
+
+        for i, mid in enumerate(mid_angles):
+            if pie_rates[i] < 0.055:
+                continue
+            rad = math.radians(mid)
+            px = int(cx + (inner_r + radius) * 0.52 * math.cos(rad))
+            py = int(cy + (inner_r + radius) * 0.52 * math.sin(rad))
+            TextBox(
+                f"{int(pie_rates[i] * 100 + 0.5)}%",
+                _sta_text_style(13, bold=True, color=(255, 255, 255, 255)),
+            ).set_offset((px, py)).set_offset_anchor("c")
+
+        for i, anchor, lx, ly in placed_labels:
+            uid = pie_users[i]
+            col = STA_PIE_PALETTE[-1] if uid == "其他" else STA_PIE_PALETTE[i % (len(STA_PIE_PALETTE) - 1)]
+            av = avatars.get(uid) if uid != "其他" else None
+            with HSplit().set_padding((8, 4)).set_sep(6).set_item_align("c").set_bg(tag_chip_bg).set_offset((lx, ly)).set_offset_anchor(anchor):
+                if av is not None:
+                    ImageBox(av, size=(26, 26), use_alphablend=True)
+                else:
+                    Spacer(10, 10).set_bg(RoundRectBg(col, 5))
+                TextBox(truncate(pie_names[i], 10), _sta_text_style(14, bold=True), optical_center=True)
+                TextBox(f"{pie_counts[i]}", _sta_text_style(13, color=STA_INK_MUTED), optical_center=True)
+
+    return frame
+
+
+async def get_pie_frame(gid, date_str, recs, topk_user: list[int], topk_name: list[str],
+                        *, width: int = STA_PANEL_WIDTH - 40, height: int = 388) -> Frame:
+    """构建环形发言分布控件，保留原有异步接口以便在布局上下文内调用。"""
+    logger.info("开始绘制发言分布环形图")
+    pie_users, pie_names, pie_counts, pie_rates, total_msgs = _compute_pie_slices(recs, topk_user, topk_name)
+    ring_img, mid_angles = _render_donut_ring(pie_users, pie_rates, 140, 58)
+    avatars = await _fetch_pie_avatars(gid, pie_users)
+    return _build_pie_frame(
+        pie_users, pie_names, pie_counts, pie_rates, total_msgs,
+        ring_img, mid_angles, avatars, width=width, height=height,
+    )
+
+
+# ================================ 词云与词典 ================================ #
+
 def reset_jieba():
+    """根据数据库中的自定义词和停用词重新初始化结巴分词词典。"""
     global last_userwords, jieba_inited
     jieba.initialize()
-    # 清空上次添加的用户词
-    for word in last_userwords: jieba.del_word(word)
-    # 读取用户词和停用词并且规范处理
+    for word in last_userwords:
+        jieba.del_word(word)
+
     userwords = file_db.get("userwords", [])
     stopwords = file_db.get("stopwords", [])
-    userwords = [word.strip() for word in userwords if word not in stopwords and word.strip() != ""]
-    stopwords = [word.strip() for word in stopwords if word.strip() != ""]
-    userwords = list(set(userwords))
-    stopwords = list(set(stopwords))
-    userwords_str = "\n".join([f'{word} n' for word in userwords])
+    userwords = list(set(word.strip() for word in userwords if word not in stopwords and word.strip() != ""))
+    stopwords = list(set(word.strip() for word in stopwords if word.strip() != ""))
     file_db.set("stopwords", stopwords)
     file_db.set("userwords", userwords)
-    # 用户词设置给jieba
-    userwords_file = io.StringIO(userwords_str)
-    jieba.load_userdict(userwords_file)
+
+    jieba.load_userdict(io.StringIO("\n".join(f"{word} n" for word in userwords)))
     last_userwords = userwords
     jieba_inited = True
-    logger.info(f'jieba已重置 用户词数:{len(userwords)} 停用词数:{len(stopwords)}')
+    logger.info(f"jieba已重置 用户词数:{len(userwords)} 停用词数:{len(stopwords)}")
 
-# jieba初始化
+
 def init_jieba():
     global jieba_inited
-    if not jieba_inited: reset_jieba()
+    if not jieba_inited:
+        reset_jieba()
 
-# 绘制词云图 返回图片和前WORD_TOPK个词的前WORD_USER_TOPK个用户以及他们的比例文本
-def draw_wordcloud(gid, date_str, recs, users, names) -> Tuple[Image.Image, str]:
-    logger.info(f"开始绘制词云图")
+
+def _format_word_contrib(
+    word: str,
+    top_users: list[tuple],
+    total_word_count: int,
+    uid_to_name: dict,
+    max_row_width: int = STA_PANEL_WIDTH - 40,
+) -> str:
+    """按可用行宽排布热词贡献成员，优先完整展示常见长度昵称，仅超宽时逐步收紧截断。"""
+    word_font = get_font(DEFAULT_BOLD_FONT, 14)
+    contrib_font = get_font(DEFAULT_FONT, 15)
+    chip_w = get_text_width(word_font, word) + 26
+    avail_w = max(240, max_row_width - chip_w - 16)
+
+    named_items = []
+    for uid, count in top_users:
+        member_name = uid_to_name.get(uid, "")
+        if member_name:
+            named_items.append((member_name, int(count / total_word_count * 100)))
+    if not named_items:
+        return ""
+
+    # 优先允许最多 6 个汉字完整显示，仅在整行宽度不足时逐级收缩或减少末尾项。
+    for limit in (12, 10, 8):
+        text = "　".join(f"{truncate(name, limit)} {pct}%" for name, pct in named_items)
+        if get_text_width(contrib_font, text) <= avail_w:
+            return text
+    kept = list(named_items)
+    while len(kept) > 1:
+        kept.pop()
+        text = "　".join(f"{truncate(name, 10)} {pct}%" for name, pct in kept)
+        if get_text_width(contrib_font, text) <= avail_w:
+            return text
+    return f"{truncate(kept[0][0], 10)} {kept[0][1]}%"
+
+
+def _build_wordcloud_data(recs, users, names) -> Tuple[Image.Image, list[tuple[str, str]]]:
+    """生成 2 倍分辨率全横向词云及前三热词的成员贡献行列表。"""
+    logger.info("开始绘制词云图")
     init_jieba()
 
     userwords = set(file_db.get("userwords", []))
     stopwords = set(file_db.get("stopwords", []))
 
-    all_words = { " ": 1 }
-    word_user_count = {} # word_user_count[word][user] = count
-
+    all_words: dict[str, int] = {}
+    word_user_count: dict[str, dict] = {}
     for rec in recs:
-        msg = extract_text(rec['msg'])
-        words = pseg.cut(msg)
+        msg = extract_text(rec["msg"])
         nouns = []
-        for word, flag in words:
-            if word in userwords:
-                nouns.append(word)
-            elif flag.startswith('n') and word not in stopwords and len(word) > 1:  
+        for word, flag in pseg.cut(msg):
+            if word in userwords or (flag.startswith("n") and word not in stopwords and len(word) > 1):
                 nouns.append(word)
         for noun in nouns:
-            if noun not in all_words:
-                all_words[noun] = 0
-                word_user_count[noun] = {}
-            all_words[noun] += 1
-            user = rec['user_id']
-            if user not in word_user_count[noun]:
-                word_user_count[noun][user] = 0
-            word_user_count[noun][user] += 1
+            all_words[noun] = all_words.get(noun, 0) + 1
+            user_map = word_user_count.setdefault(noun, {})
+            uid = rec["user_id"]
+            user_map[uid] = user_map.get(uid, 0) + 1
 
-    WORD_TOPK = 3
-    WORD_USER_TOPK = 5    
+    word_topk = 3
+    word_user_topk = 4
+    topk_words = [w for w, _ in sorted(all_words.items(), key=lambda x: x[1], reverse=True)[:word_topk]]
+    uid_to_name = dict(zip(users, names))
 
-    # 统计前WORD_TOPK个词的前WORD_USER_TOPK个用户以及他们的比例(结果为topk_word_user=[[(user, rate), ...], ...])
-    topk_words = sorted(all_words.items(), key=lambda x: x[1], reverse=True)[:WORD_TOPK]
-    topk_words = [word for word, _ in topk_words if word != " "]
-    topk_word_user = {}
+    rank_rows: list[tuple[str, str]] = []
     for word in topk_words:
-        topk_word_user[word] = sorted(word_user_count[word].items(), key=lambda x: x[1], reverse=True)[:WORD_USER_TOPK]
-        topk_word_user[word] = [(user, count/all_words[word]) for user, count in topk_word_user[word]]
+        top_u = sorted(word_user_count[word].items(), key=lambda x: x[1], reverse=True)[:word_user_topk]
+        contrib = _format_word_contrib(word, top_u, all_words[word], uid_to_name)
+        if contrib:
+            rank_rows.append((word, contrib))
 
-    FONT_SIZE_MAX = 50
-    FONT_SIZE_MIN = 10
-    WC_W = 400
-    WC_H = 200
+    freq_source = all_words if all_words else {"暂无热词": 1}
 
-    main_h = get_theme_color_info(gid, date_str)["hue"]
-
-    # 随机颜色
-    def random_color(word, font_size, position, orientation, random_state=None, **kwargs):
-        l = 1.0 - (font_size - FONT_SIZE_MIN) / (FONT_SIZE_MAX - FONT_SIZE_MIN)
-        l = 0.4 + l * 0.5
-        h = main_h + random.uniform(-0.05, 0.05)
-        h = h % 1.0
-        s = 1.0 - l
-        r, g, b = colorsys.hls_to_rgb(h, l, s)
-        r = int(r * 255)
-        g = int(g * 255)
-        b = int(b * 255)
-        return f'rgb({r}, {g}, {b})'
+    def sekai_word_color(word, font_size, position, orientation, random_state=None, **kwargs):
+        idx = 0 if font_size >= 62 else (1 if font_size >= 44 else (2 if font_size >= 30 else (3 if font_size >= 22 else 4)))
+        r, g, b = STA_WC_PALETTE[idx]
+        return f"rgb({r}, {g}, {b})"
 
     wc = wordcloud.WordCloud(
         font_path=FONT_PATH,
         background_color=None,
-        width=WC_W,
-        height=WC_H,
-        max_words=100,
-        max_font_size=FONT_SIZE_MAX,
-        min_font_size=FONT_SIZE_MIN,
+        width=800,
+        height=280,
+        max_words=90,
+        max_font_size=84,
+        min_font_size=16,
+        prefer_horizontal=1.0,
         random_state=42,
-        color_func=random_color,
-        mode='RGBA',
+        color_func=sekai_word_color,
+        mode="RGBA",
     )
+    wc.generate_from_frequencies(freq_source)
+    return wc.to_image(), rank_rows
 
-    wc.generate_from_frequencies(all_words)
-    img = wc.to_image()
 
-    # 前WORD_TOPK个词的前WORD_USER_TOPK个用户以及他们的比例
-    text = ""
-    for i in range(len(topk_words)):
-        word = topk_words[i]
-        text += f"[{word}]  "
-        fst = True
-        for j in range(WORD_USER_TOPK):
-            if j >= len(topk_word_user[word]):
-                break
-            user, rate = topk_word_user[word][j]
-            name = ""
-            for k in range(len(users)):
-                if users[k] == user:
-                    name = names[k]
-                    break
-            if name == "": continue
-            name = truncate(name, 6)
-            if fst: fst = False
-            else: text += " | "
-            text += f"{name}({int(rate * 100)}%)"
-        if i != len(topk_words) - 1: text += "\n"
-
+def draw_wordcloud(gid, date_str, recs, users, names) -> Tuple[Image.Image, str]:
+    """保留兼容签名，返回词云图像与格式化热词贡献文本。"""
+    img, rank_rows = _build_wordcloud_data(recs, users, names)
+    text = "\n".join(f"[{word}]  {contrib}" for word, contrib in rank_rows)
     return img, text
 
 
+# ================================ 活跃柱状图 ================================ #
 
-# 绘制sta图
-async def draw_sta(gid, recs, interval, topk1, topk2, user, name, date_str):
-    logger.info(f"开始绘制所有sta统计图")
-    plt.subplots_adjust(wspace=0.0, hspace=0.0)
+def draw_plot(gid, date_str, ax: plt.Axes, recs, interval, topk_user, topk_name):
+    """在指定坐标轴绘制全天分时段消息与图片消息柱状图。"""
+    logger.info("开始绘制分时段活跃图")
+    n_bins = max(1, int(24 * 60 / interval))
+    all_bins = [0] * n_bins
+    img_bins = [0] * n_bins
 
-    fig, ax = plt.subplots(figsize=(8, 4), nrows=1, ncols=1)
-    fig.tight_layout()
-    draw_plot(gid, date_str, ax, recs, interval, user[:topk2], name[:topk2])
-    plot_image = plt_fig_to_image(fig)
+    for rec in recs:
+        t = rec["time"]
+        idx = int((t.hour * 60 + t.minute) / interval)
+        if 0 <= idx < n_bins:
+            all_bins[idx] += 1
+            if has_image(rec["msg"]):
+                img_bins[idx] += 1
 
-    wordcloud_image, word_rank_text = draw_wordcloud(gid, date_str, recs, user, name)
+    xs = [datetime.strptime("00:00", "%H:%M") + timedelta(minutes=interval * i) for i in range(n_bins)]
+    bar_w = timedelta(minutes=interval * 0.82)
+    ax.bar(xs, all_bins, width=bar_w, align="edge", color="#6BA8E5", alpha=0.88, label="全部消息", edgecolor="none")
+    ax.bar(xs, img_bins, width=bar_w, align="edge", color="#2659A8", alpha=0.85, label="图片消息", edgecolor="none")
 
-    c1, c2 = get_theme_color_info(gid, date_str)["colors"]
-    bg_color = LinearGradient(c1=c1, c2=c2, p1=(1, 1), p2=(0, 0))
-    with Canvas(bg=FillBg(bg_color)).set_padding(10) as canvas:
-        with VSplit().set_sep(10).set_padding(10):
-            bg = RoundRectBg(fill=(255, 255, 255, 200), radius=10, blurglass=True)
-
-            title = TextBox(f"{date_str} 群聊消息统计 总消息数: {len(recs)}条")
-            title.set_bg(bg).set_padding(10).set_w(850)
-            title.set_style(TextStyle(size=24, color=(0, 0, 0, 255), font=DEFAULT_FONT))
-
-            (await get_pie_frame(gid, date_str, recs, user[:topk1], name[:topk1])).set_bg(bg).set_w(850).set_h(440)
-            ImageBox(wordcloud_image, image_size_mode='fit', use_alphablend=True).set_bg(bg).set_padding(32).set_w(850)
-
-            wrt = TextBox(word_rank_text, line_count=3)
-            wrt.set_bg(bg).set_padding(16).set_w(850)
-            wrt.set_style(TextStyle(size=20, color=(100, 100, 100, 255), font=DEFAULT_FONT))
-
-            ImageBox(plot_image, image_size_mode='fit', use_alphablend=True).set_bg(bg).set_padding(16).set_w(850)
-
-    logger.info(f"绘制完成")
-    return await canvas.get_img()
+    ax.xaxis.set_major_locator(mdates.HourLocator(interval=2))
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%H"))
+    ax.set_xlim(xs[0], xs[-1] + timedelta(minutes=interval))
+    ax.set_ylim(0, max(1, max(all_bins)) * 1.18)
+    _style_bar_axes(ax, ylabel="消息数")
+    ax.legend(frameon=False, fontsize=9.5, loc="upper left", ncol=2)
 
 
-# 绘制sta图（长时间统计版本）
-async def draw_sta_sum(gid, recs, interval, topk1, topk2, user, name, date_str):
-    logger.info(f"开始绘制所有sta统计图")
-    plt.subplots_adjust(wspace=0.0, hspace=0.0)
+def draw_long_sta_date_count_plot(gid, date_str, ax: plt.Axes, topk_user, topk_name, recs):
+    """在指定坐标轴绘制长周期统计的每日消息总量柱状图。"""
+    logger.info("开始绘制长周期每日活跃图")
+    if not recs:
+        return
+    start_day = min(rec["time"].date() for rec in recs)
+    end_day = max(rec["time"].date() for rec in recs)
+    day_count = (end_day - start_day).days + 1
+    dates = [datetime.combine(start_day + timedelta(days=i), datetime.min.time()) for i in range(day_count)]
 
-    fig, ax = plt.subplots(figsize=(8, 4), nrows=1, ncols=1)
-    fig.tight_layout()
-    draw_plot(gid, date_str, ax, recs, interval, user[:topk2], name[:topk2])
-    plot_image = plt_fig_to_image(fig)
+    counts = [0] * day_count
+    img_counts = [0] * day_count
+    for rec in recs:
+        index = (rec["time"].date() - start_day).days
+        if 0 <= index < day_count:
+            counts[index] += 1
+            if has_image(rec["msg"]):
+                img_counts[index] += 1
 
-    fig, ax = plt.subplots(figsize=(8, 5), nrows=1, ncols=1)
-    fig.tight_layout()
-    draw_long_sta_date_count_plot(gid, date_str, ax, user[:topk2], name[:topk2], recs)
-    date_count_image = plt_fig_to_image(fig)
-
-    wordcloud_image, word_rank_text = draw_wordcloud(gid, date_str, recs, user, name)
-
-    c1, c2 = get_theme_color_info(gid, date_str)["colors"]
-    bg_color = LinearGradient(c1=c1, c2=c2, p1=(1, 1), p2=(0, 0))
-    with Canvas(bg=FillBg(bg_color)).set_padding(10) as canvas:
-        with VSplit().set_sep(10).set_padding(10):
-            bg = RoundRectBg(fill=(255, 255, 255, 200), radius=10, blurglass=True)
-
-            title = TextBox(f"{date_str} 群聊消息统计 总消息数: {len(recs)}条")
-            title.set_bg(bg).set_padding(10).set_w(850 + 850 + 10)
-            title.set_style(TextStyle(size=24, color=(0, 0, 0, 255), font=DEFAULT_FONT))
-
-            with HSplit().set_sep(10):
-                with VSplit().set_sep(10):
-                    (await get_pie_frame(gid, date_str, recs, user[:topk1], name[:topk1])).set_bg(bg).set_w(850).set_h(440)
-                    ImageBox(wordcloud_image, image_size_mode='fit', use_alphablend=True).set_bg(bg).set_padding(32).set_w(850)
-
-                    wrt = TextBox(word_rank_text, line_count=3)
-                    wrt.set_bg(bg).set_padding(16).set_w(850)
-                    wrt.set_style(TextStyle(size=20, color=(100, 100, 100, 255), font=DEFAULT_FONT))
-                
-                with VSplit().set_sep(10):
-                    ImageBox(plot_image, image_size_mode='fit', use_alphablend=True).set_bg(bg).set_padding(16).set_w(850)
-                    ImageBox(date_count_image, image_size_mode='fit', use_alphablend=True).set_bg(bg).set_padding(16).set_w(850)
-
-    logger.info(f"绘制完成")
-    return await canvas.get_img()
+    ax.bar(dates, counts, label="每日消息", color="#6BA8E5", alpha=0.88, width=0.78, edgecolor="none")
+    ax.bar(dates, img_counts, label="图片消息", color="#2659A8", alpha=0.85, width=0.78, edgecolor="none")
+    ax.xaxis.set_major_locator(mdates.AutoDateLocator())
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%m-%d"))
+    ax.set_ylim(0, max(1, max(counts)) * 1.18)
+    _style_bar_axes(ax, ylabel="消息数")
+    ax.legend(frameon=False, fontsize=9.5, loc="upper left", ncol=2)
 
 
+def _render_transparent_plot(plot_fn, figsize: tuple[float, float]) -> Image.Image:
+    """使用独立透明画布渲染 matplotlib 图表并确保关闭 figure 释放内存。"""
+    fig, ax = plt.subplots(figsize=figsize, dpi=160)
+    try:
+        fig.patch.set_alpha(0.0)
+        ax.patch.set_alpha(0.0)
+        plot_fn(ax)
+        fig.tight_layout(pad=0.6)
+        return plt_fig_to_image(fig, transparent=True)
+    finally:
+        plt.close(fig)
 
-# 绘制群总聊天数关于时间的折线图 
+
+# ================================ 毛玻璃卡片组装 ================================ #
+
+def _add_card_header(inner_w: int, title: str, right_hint: str) -> None:
+    with Frame().set_size((inner_w, 26)).set_content_align("l"):
+        TextBox(title, _sta_text_style(18, bold=True))
+        if right_hint:
+            with Frame().set_size((inner_w, 26)).set_content_align("r"):
+                TextBox(right_hint, _sta_text_style(14, color=STA_INK_MUTED))
+
+
+def _add_wordcloud_card(panel_w: int, inner_w: int, card_bg, wc_img: Image.Image,
+                        rank_rows: list[tuple[str, str]], title: str = "今日热词",
+                        *, card_h: Optional[int] = None) -> None:
+    word_chip_bg = RoundRectBg(STA_WORD_CHIP_BG, 6)
+    divider_bg = FillBg(STA_DIVIDER_COLOR)
+    card = VSplit().set_w(panel_w).set_padding((20, 16)).set_sep(12).set_item_align("l").set_bg(card_bg)
+    if card_h is not None:
+        card.set_h(card_h)
+    with card:
+        _add_card_header(inner_w, title, "高频词云与贡献占比")
+        ImageBox(wc_img, size=(inner_w, 280), image_size_mode="fit", use_alphablend=True)
+        if rank_rows:
+            Spacer(w=inner_w, h=1).set_bg(divider_bg)
+            with VSplit().set_w(inner_w).set_sep(8).set_item_align("l"):
+                for word, contrib in rank_rows:
+                    with HSplit().set_sep(10).set_item_align("c").set_content_align("l"):
+                        pill_badge(
+                            word,
+                            size=14,
+                            bold=True,
+                            color=STA_WORD_CHIP_INK,
+                            bg=word_chip_bg,
+                            padding=(10, 3),
+                        )
+                        TextBox(contrib, _sta_text_style(15, color=STA_INK_BODY), optical_center=True)
+
+
+async def draw_sta(gid, recs, interval, topk1, topk2, user, name, date_str,
+                   *, dt: Optional[datetime] = None):
+    """绘制每日群聊统计毛玻璃长图。"""
+    logger.info("开始绘制每日群聊统计图")
+    panel_w = STA_PANEL_WIDTH
+    outer_w = panel_w + 16 * 2
+    inner_w = panel_w - 40
+    active_members = len({rec["user_id"] for rec in recs})
+
+    plot_image = _render_transparent_plot(
+        lambda ax: draw_plot(gid, date_str, ax, recs, interval, user[:topk2], name[:topk2]),
+        figsize=(8.0, 3.1),
+    )
+    wc_img, rank_rows = _build_wordcloud_data(recs, user, name)
+    pie_users, pie_names, pie_counts, pie_rates, total_msgs = _compute_pie_slices(recs, user[:topk1], name[:topk1])
+    ring_img, mid_angles = _render_donut_ring(pie_users, pie_rates, 140, 58)
+    avatars = await _fetch_pie_avatars(gid, pie_users)
+
+    glass_outer = RoundRectBg(STA_GLASS_OUTER, STA_GLASS_RADIUS, blurglass=True)
+    glass_card = RoundRectBg(STA_GLASS_CARD, STA_GLASS_RADIUS, blurglass=True)
+    chip_bg = RoundRectBg(STA_CHIP_BG, 8)
+
+    try:
+        with Canvas(bg=get_daylight_bg(STA_BG_PRESET, dt=dt)).set_padding(STA_BG_PADDING) as canvas:
+            with VSplit().set_w(outer_w).set_padding(16).set_sep(14).set_item_align("l").set_bg(glass_outer):
+                # 顶栏毛玻璃面板
+                with VSplit().set_w(panel_w).set_padding((20, 14)).set_sep(6).set_item_align("l").set_bg(glass_outer):
+                    with Frame().set_size((inner_w, 34)).set_content_align("l"):
+                        with HSplit().set_sep(14).set_item_align("b"):
+                            TextBox("群聊消息统计", _sta_text_style(24, bold=True))
+                            TextBox(date_str, _sta_text_style(16, color=STA_INK_BODY))
+                        with Frame().set_size((inner_w, 34)).set_content_align("r"):
+                            pill_badge(
+                                f"共 {len(recs)} 条消息",
+                                size=16,
+                                bold=True,
+                                color=STA_INK_BODY,
+                                bg=chip_bg,
+                                padding=(12, 4),
+                            )
+
+                # 卡片 1：发言分布
+                with VSplit().set_w(panel_w).set_padding((20, 16)).set_sep(8).set_item_align("l").set_bg(glass_card):
+                    _add_card_header(inner_w, "发言分布", f"{active_members} 位成员活跃")
+                    _build_pie_frame(
+                        pie_users, pie_names, pie_counts, pie_rates, total_msgs,
+                        ring_img, mid_angles, avatars, width=inner_w,
+                    )
+
+                # 卡片 2：今日热词与贡献
+                _add_wordcloud_card(panel_w, inner_w, glass_card, wc_img, rank_rows, title="今日热词")
+
+                # 卡片 3：分时段活跃度
+                with VSplit().set_w(panel_w).set_padding((20, 16)).set_sep(10).set_item_align("l").set_bg(glass_card):
+                    _add_card_header(inner_w, "分时段活跃度", f"每 {interval} 分钟统计")
+                    ImageBox(plot_image, size=(inner_w, None), image_size_mode="fit", use_alphablend=True)
+
+        logger.info("每日群聊统计图绘制完成")
+        return await canvas.get_img()
+    finally:
+        plot_image.close()
+        wc_img.close()
+        ring_img.close()
+        for av in avatars.values():
+            if av is not None:
+                av.close()
+
+
+async def draw_sta_sum(gid, recs, interval, topk1, topk2, user, name, date_str,
+                       *, dt: Optional[datetime] = None):
+    """绘制长周期 2×2 等高网格群聊统计毛玻璃图。"""
+    logger.info("开始绘制长周期群聊统计图")
+    col_w = STA_PANEL_WIDTH
+    col_sep = 14
+    full_w = col_w * 2 + col_sep
+    outer_w = full_w + 16 * 2
+    col_inner_w = col_w - 40
+    header_inner_w = full_w - 40
+    active_members = len({rec["user_id"] for rec in recs})
+
+    wc_img, rank_rows = _build_wordcloud_data(recs, user, name)
+    # 按两行 2×2 等高卡片排布，确保中间横缝与底部边线左右严格对齐。
+    row1_pie_h = 388
+    row1_card_h = 32 + 26 + 8 + row1_pie_h
+    row2_extra_h = (12 + 1 + 12 + len(rank_rows) * 24 + max(0, len(rank_rows) - 1) * 8) if rank_rows else 0
+    row2_card_h = 32 + 26 + 12 + 280 + row2_extra_h
+    row1_plot_h = row1_card_h - 32 - 26 - 10
+    row2_plot_h = row2_card_h - 32 - 26 - 10
+
+    plot_image = _render_transparent_plot(
+        lambda ax: draw_plot(gid, date_str, ax, recs, interval, user[:topk2], name[:topk2]),
+        figsize=(8.0, row1_plot_h / 100.0),
+    )
+    date_count_image = _render_transparent_plot(
+        lambda ax: draw_long_sta_date_count_plot(gid, date_str, ax, user[:topk2], name[:topk2], recs),
+        figsize=(8.0, row2_plot_h / 100.0),
+    )
+    pie_users, pie_names, pie_counts, pie_rates, total_msgs = _compute_pie_slices(recs, user[:topk1], name[:topk1])
+    ring_img, mid_angles = _render_donut_ring(pie_users, pie_rates, 140, 58)
+    avatars = await _fetch_pie_avatars(gid, pie_users)
+
+    glass_outer = RoundRectBg(STA_GLASS_OUTER, STA_GLASS_RADIUS, blurglass=True)
+    glass_card = RoundRectBg(STA_GLASS_CARD, STA_GLASS_RADIUS, blurglass=True)
+    chip_bg = RoundRectBg(STA_CHIP_BG, 8)
+
+    try:
+        with Canvas(bg=get_daylight_bg(STA_BG_PRESET, dt=dt)).set_padding(STA_BG_PADDING) as canvas:
+            with VSplit().set_w(outer_w).set_padding(16).set_sep(14).set_item_align("l").set_bg(glass_outer):
+                # 顶部通栏毛玻璃面板
+                with VSplit().set_w(full_w).set_padding((20, 14)).set_sep(6).set_item_align("l").set_bg(glass_outer):
+                    with Frame().set_size((header_inner_w, 34)).set_content_align("l"):
+                        with HSplit().set_sep(14).set_item_align("b"):
+                            TextBox("群聊消息统计", _sta_text_style(24, bold=True))
+                            TextBox(date_str, _sta_text_style(16, color=STA_INK_BODY))
+                        with Frame().set_size((header_inner_w, 34)).set_content_align("r"):
+                            pill_badge(
+                                f"共 {len(recs)} 条消息",
+                                size=16,
+                                bold=True,
+                                color=STA_INK_BODY,
+                                bg=chip_bg,
+                                padding=(12, 4),
+                            )
+
+                # 第一行：发言分布与分时段活跃度等高对齐
+                with HSplit().set_w(full_w).set_sep(col_sep).set_item_align("lt"):
+                    with VSplit().set_w(col_w).set_h(row1_card_h).set_padding((20, 16)).set_sep(8).set_item_align("l").set_bg(glass_card):
+                        _add_card_header(col_inner_w, "发言分布", f"{active_members} 位成员活跃")
+                        _build_pie_frame(
+                            pie_users, pie_names, pie_counts, pie_rates, total_msgs,
+                            ring_img, mid_angles, avatars, width=col_inner_w, height=row1_pie_h,
+                        )
+                    with VSplit().set_w(col_w).set_h(row1_card_h).set_padding((20, 16)).set_sep(10).set_item_align("l").set_bg(glass_card):
+                        _add_card_header(col_inner_w, "分时段活跃度", f"每 {interval} 分钟统计")
+                        ImageBox(plot_image, size=(col_inner_w, row1_plot_h), image_size_mode="fit", use_alphablend=True)
+
+                # 第二行：高频热词与每日活跃趋势等高对齐
+                with HSplit().set_w(full_w).set_sep(col_sep).set_item_align("lt"):
+                    _add_wordcloud_card(
+                        col_w, col_inner_w, glass_card, wc_img, rank_rows,
+                        title="高频热词", card_h=row2_card_h,
+                    )
+                    with VSplit().set_w(col_w).set_h(row2_card_h).set_padding((20, 16)).set_sep(10).set_item_align("l").set_bg(glass_card):
+                        _add_card_header(col_inner_w, "每日活跃趋势", "按日统计消息总量")
+                        ImageBox(date_count_image, size=(col_inner_w, row2_plot_h), image_size_mode="fit", use_alphablend=True)
+
+        logger.info("长周期群聊统计图绘制完成")
+        return await canvas.get_img()
+    finally:
+        plot_image.close()
+        date_count_image.close()
+        wc_img.close()
+        ring_img.close()
+        for av in avatars.values():
+            if av is not None:
+                av.close()
+
+
+# ================================ 单项趋势图表 ================================ #
+
 def draw_date_count_plot(dates, counts, path, user_counts=None):
-    logger.info(f"开始绘制群总聊天数关于时间的折线图到{path}")
-    plt.figure(figsize=(8, 4))
-    plt.bar(dates, counts, label='其他消息数', color='#bbbbbb', width=1)
-    if user_counts is not None:
-        plt.bar(dates, user_counts, label='用户消息数', color='#dddddd', width=1)
-    plt.gca().xaxis.set_major_locator(mdates.AutoDateLocator())
-    plt.gca().xaxis.set_major_formatter(mdates.DateFormatter('%m-%d'))
-    plt.xlabel('日期')
-    plt.ylabel('消息总数')
-    plt.xticks(fontsize=8)
-    plt.yticks(fontsize=8)
-    plt.legend(fontsize=8)
-    plt.savefig(path)
-    plt.close()
-    logger.info(f"绘制完成")
-    
+    """绘制群总消息量按日柱状图并保存至指定路径。"""
+    logger.info(f"开始绘制群总聊天数趋势图到{path}")
+    fig, ax = plt.subplots(figsize=(8.0, 4.0), dpi=160)
+    try:
+        fig.patch.set_facecolor("#F8FAFC")
+        ax.set_facecolor("#F8FAFC")
+        ax.bar(dates, counts, label="群消息总数", color="#6BA8E5", alpha=0.88, width=0.78, edgecolor="none")
+        if user_counts is not None:
+            ax.bar(dates, user_counts, label="指定成员消息", color="#2659A8", alpha=0.88, width=0.78, edgecolor="none")
+        ax.xaxis.set_major_locator(mdates.AutoDateLocator())
+        ax.xaxis.set_major_formatter(mdates.DateFormatter("%m-%d"))
+        ax.set_xlabel("日期", fontsize=9.5, color="#334155")
+        max_val = max(counts) if counts else 1
+        ax.set_ylim(0, max(1, max_val) * 1.18)
+        _style_bar_axes(ax, ylabel="消息总数")
+        ax.legend(frameon=False, fontsize=9.5, loc="upper left", ncol=2)
+        fig.tight_layout(pad=0.8)
+        fig.savefig(path)
+    finally:
+        plt.close(fig)
+    logger.info("趋势图绘制完成")
 
-# 绘制词汇统计
+
 def draw_word_count_plot(dates, topk_user, topk_name, user_counts, user_date_counts, word, path):
-    logger.info(f"开始绘制词汇统计到{path}")
-
+    """绘制指定词汇的成员占比饼图与按日堆叠柱状图并保存至指定路径。"""
+    logger.info(f"开始绘制词汇统计图到{path}")
     k, n = len(topk_user), len(dates)
     other_users = [user for user in user_counts.keys() if user not in topk_user]
+    mpl_colors = [(r / 255, g / 255, b / 255) for r, g, b, _ in STA_PIE_PALETTE]
 
-    plt.figure(figsize=(8, 8))
-    ax1 = plt.subplot(211)
-    ax2 = plt.subplot(212)
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(8.0, 8.2), dpi=160)
+    try:
+        fig.patch.set_facecolor("#F8FAFC")
+        ax1.set_facecolor("#F8FAFC")
+        ax2.set_facecolor("#F8FAFC")
 
-    topk_user_count = [user_counts[user_id] for user_id in topk_user]
-    topk_user_count += [sum([user_counts[user_id] for user_id in other_users])]
-    labels = [f'{topk_name[i]} ({topk_user_count[i]})' for i in range(k)]
-    labels += [f'其他 ({topk_user_count[k]})']
-    ax1.pie(topk_user_count, labels=labels, autopct='%1.1f%%', shadow=False, startangle=90)
+        topk_user_count = [user_counts[user_id] for user_id in topk_user]
+        other_total = sum(user_counts[user_id] for user_id in other_users)
+        labels = [f"{topk_name[i]} ({topk_user_count[i]})" for i in range(k)]
+        pie_colors = [mpl_colors[i % (len(mpl_colors) - 1)] for i in range(k)]
+        if other_total > 0:
+            topk_user_count.append(other_total)
+            labels.append(f"其他 ({other_total})")
+            pie_colors.append(mpl_colors[-1])
 
-    date_topk_count = [[user_date_counts[i][user_id] for i in range(n)] for user_id in topk_user]
-    date_topk_count += [[sum([user_date_counts[i][user_id] for user_id in other_users]) for i in range(n)]]
-    bottom = [0] * n
-    for i in range(k):
-        ax2.bar(dates, date_topk_count[i], label=topk_name[i], bottom=bottom, width=1)
-        bottom = [bottom[j] + date_topk_count[i][j] for j in range(n)]
-    ax2.bar(dates, date_topk_count[k], label='其他', bottom=bottom, width=1)
-    ax2.xaxis.set_major_locator(mdates.AutoDateLocator())
-    ax2.xaxis.set_major_formatter(mdates.DateFormatter('%m-%d'))
-    ax2.legend(fontsize=8)
-    ax2.set_xlabel('日期')
-    ax2.set_ylabel(f'消息数')
-    plt.xticks(fontsize=8)
-    plt.yticks(fontsize=8)
-    plt.tight_layout()
-    plt.savefig(path)
-    plt.close()
-    logger.info(f"绘制完成")
+        if sum(topk_user_count) > 0:
+            ax1.pie(
+                topk_user_count,
+                labels=labels,
+                colors=pie_colors,
+                autopct="%1.1f%%",
+                shadow=False,
+                startangle=90,
+                wedgeprops={"edgecolor": "#FFFFFF", "linewidth": 1.2},
+                textprops={"fontsize": 9.5, "color": "#1E293B"},
+            )
+            ax1.set_title(f"词汇“{word}”发言占比", fontsize=11.5, fontweight="bold", color="#161616", pad=8)
+        else:
+            ax1.axis("off")
+            ax1.text(0.5, 0.5, f"统计区间内未匹配到“{word}”", ha="center", va="center", fontsize=12, color="#64748B")
 
+        date_topk_count = [[user_date_counts[i][user_id] for i in range(n)] for user_id in topk_user]
+        date_other_count = [sum(user_date_counts[i][user_id] for user_id in other_users) for i in range(n)]
+        bottom = [0] * n
+        for i in range(k):
+            ax2.bar(
+                dates,
+                date_topk_count[i],
+                label=topk_name[i],
+                bottom=bottom,
+                width=0.78,
+                color=mpl_colors[i % (len(mpl_colors) - 1)],
+                edgecolor="none",
+            )
+            bottom = [bottom[j] + date_topk_count[i][j] for j in range(n)]
+        if other_total > 0:
+            ax2.bar(
+                dates,
+                date_other_count,
+                label="其他",
+                bottom=bottom,
+                width=0.78,
+                color=mpl_colors[-1],
+                edgecolor="none",
+            )
+            bottom = [bottom[j] + date_other_count[j] for j in range(n)]
 
-# 绘制长时间统计的群总聊天数关于时间的折线图
-def draw_long_sta_date_count_plot(gid, date_str, ax: plt.Axes, topk_user, topk_name, recs):
-    logger.info(f"开始绘制长时间统计的群总聊天数关于时间的折线图")
+        ax2.xaxis.set_major_locator(mdates.AutoDateLocator())
+        ax2.xaxis.set_major_formatter(mdates.DateFormatter("%m-%d"))
+        ax2.set_xlabel("日期", fontsize=9.5, color="#334155")
+        max_bar = max(bottom) if bottom else 1
+        ax2.set_ylim(0, max(1, max_bar) * 1.18)
+        _style_bar_axes(ax2, ylabel="出现次数")
+        if k > 0 or other_total > 0:
+            ax2.legend(frameon=False, fontsize=8.5, loc="upper left", ncol=min(4, max(1, k + int(other_total > 0))))
 
-    # 计算起止时间
-    start_date = recs[0]['time']
-    end_date = recs[-1]['time']
-    dates = [start_date + timedelta(days=i) for i in range((end_date - start_date).days + 1)]
-
-    # 计算每日消息数
-    counts = [0] * len(dates)
-    for rec in recs:
-        date = rec['time']
-        index = (date - start_date).days
-        counts[index] += 1
-
-    # 计算topk用户的每日消息数
-    user_counts = [[0] * len(dates) for _ in range(len(topk_user))]
-    for rec in recs:
-        user_id = rec['user_id']
-        if user_id not in topk_user: continue
-        date = rec['time']
-        index = (date - start_date).days
-        user_counts[topk_user.index(user_id)][index] += 1
-
-    # 绘制图
-    # cmap = get_cmap(gid, date_str)
-    ax.bar(dates, counts, label='日消息数', color='#bbbbbb', width=1)
-    # for i in range(len(topk_user)):
-    #     ax.plot(dates, user_counts[i], label=topk_name[i], color=cmap[i])
-
-    ax.xaxis.set_major_locator(mdates.AutoDateLocator())
-    ax.xaxis.set_major_formatter(mdates.DateFormatter('%m-%d'))
-    ax.legend(fontsize=8)
-
+        fig.tight_layout(pad=1.0)
+        fig.savefig(path)
+    finally:
+        plt.close(fig)
+    logger.info("词汇统计图绘制完成")

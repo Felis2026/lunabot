@@ -1,9 +1,10 @@
 from typing import Tuple, List, Union, Optional
 from collections import defaultdict
+from functools import lru_cache
 from random import randrange
 from itertools import chain
 from bisect import bisect_right
-from PIL import Image, ImageSequence
+from PIL import Image, ImageDraw, ImageOps, ImageSequence
 import numpy as np
 from pathlib import Path
 import math
@@ -523,4 +524,72 @@ def center_crop_by_aspect_ratio(img: Image.Image, aspect_ratio: float):
     right = left + target_width
     bottom = top + target_height
     return img.crop((left, top, right, bottom))
+
+
+@lru_cache(maxsize=16)
+def build_rounded_thumb_assets(
+    size: Tuple[int, int],
+    radius: int = 6,
+    stroke_color: Optional[Tuple[int, int, int, int]] = (0, 0, 0, 24),
+    supersample: int = 3,
+) -> Tuple[Image.Image, Optional[Image.Image]]:
+    """生成并缓存超采样圆角蒙版与可选描边层，平滑边缘并避免重复绘制。"""
+    width, height = size
+    scaled_w, scaled_h = width * supersample, height * supersample
+    scaled_mask = Image.new('L', (scaled_w, scaled_h), 0)
+    ImageDraw.Draw(scaled_mask).rounded_rectangle(
+        (0, 0, scaled_w - 1, scaled_h - 1),
+        radius=radius * supersample,
+        fill=255,
+    )
+    scaled_stroke = None
+    if stroke_color is not None:
+        scaled_stroke = Image.new('RGBA', (scaled_w, scaled_h), (0, 0, 0, 0))
+        ImageDraw.Draw(scaled_stroke).rounded_rectangle(
+            (0, 0, scaled_w - 1, scaled_h - 1),
+            radius=radius * supersample,
+            outline=stroke_color,
+            width=supersample,
+        )
+    try:
+        mask = scaled_mask.resize((width, height), Image.Resampling.LANCZOS)
+        stroke = (
+            scaled_stroke.resize((width, height), Image.Resampling.LANCZOS)
+            if scaled_stroke is not None
+            else None
+        )
+        return mask, stroke
+    finally:
+        scaled_mask.close()
+        if scaled_stroke is not None:
+            scaled_stroke.close()
+
+
+def round_image_with_stroke(
+    img: Image.Image,
+    size: Optional[Tuple[int, int]] = None,
+    radius: int = 6,
+    stroke_color: Optional[Tuple[int, int, int, int]] = (0, 0, 0, 24),
+    supersample: int = 3,
+    fit: bool = False,
+) -> Image.Image:
+    """将图片缩放到目标尺寸后应用超采样圆角与极细描边，返回新 RGBA 图像。"""
+    rgba = img.convert('RGBA')
+    target_size = size or rgba.size
+    if rgba.size != target_size:
+        resized = (
+            ImageOps.fit(rgba, target_size, method=Image.Resampling.LANCZOS)
+            if fit
+            else rgba.resize(target_size, Image.Resampling.LANCZOS)
+        )
+        if rgba is not img:
+            rgba.close()
+        rgba = resized
+    elif rgba is img:
+        rgba = rgba.copy()
+    mask, stroke = build_rounded_thumb_assets(target_size, radius, stroke_color, supersample)
+    rgba.putalpha(mask)
+    if stroke is not None:
+        rgba.alpha_composite(stroke)
+    return rgba
 
