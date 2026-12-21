@@ -7,17 +7,27 @@ from .handler import *
 class SekaiGroupSubHelper:
     all_subs: List['SekaiGroupSubHelper'] = []
 
-    def __init__(self, id: str, name: str, regions: List[str], hide: bool = False):
+    def __init__(
+        self,
+        id: str,
+        name: str,
+        regions: List[str],
+        hide: bool = False,
+        region_storage_names: Dict[str, str] = None,
+    ):
         self.id = id
         self.name = name
         self.regions = regions
         self.hide = hide
+        # 订阅键包含中文区服名；区服列表为子集时可显式传入映射，避免既有键错位。
+        if region_storage_names is None:
+            region_storage_names = dict(zip(regions, ALL_SERVER_REGION_NAMES))
         self.subs = {
             region: GroupSubHelper(
-                f"{name}({region_name})_群聊",
+                f"{name}({region_storage_names[region]})_群聊",
                 file_db,
                 logger,
-            ) for region, region_name in zip(regions, ALL_SERVER_REGION_NAMES)
+            ) for region in regions
         }
         SekaiGroupSubHelper.all_subs.append(self)
 

@@ -8,6 +8,7 @@ from ..common import *
 from ..handler import *
 from ..asset import *
 from ..draw import *
+from ..sub import SekaiUserSubHelper, SekaiGroupSubHelper
 from .card import get_card_full_thumbnail, get_card_image, get_character_sd_image
 from .honor import compose_full_honor_image
 from .deck import make_deck_info_label
@@ -31,6 +32,30 @@ BIRTHDAY_RESOURCE_TABLES = dict(
     material='materials', boost_item='boostItems', practice_ticket='practiceTickets',
     skill_practice_ticket='skillPracticeTickets', mysekai_material='mysekaiMaterials',
     mysekai_item='mysekaiItems', gacha_ticket='gachaTickets',
+)
+
+BIRTHDAY_NOTIFY_REGIONS = ['cn', 'jp']
+BIRTHDAY_NOTIFY_REGION_NAMES = {region: get_region_name(region) for region in BIRTHDAY_NOTIFY_REGIONS}
+BIRTHDAY_START_NOTIFY_BEFORE = timedelta(hours=7)
+BIRTHDAY_END_NOTIFY_BEFORE = timedelta(hours=3)
+BIRTHDAY_NOTIFY_STAGES = (
+    ('start', '生日浇水 ({region_name}) 开启提醒', SEKAI_BLUE_BG),
+    ('drop_end', '生日露滴掉落 ({region_name}) 结束提醒', SEKAI_RED_BG),
+    ('water_end', '生日浇水 ({region_name}) 结束提醒', SEKAI_RED_BG),
+)
+
+bdwater_group_sub = SekaiGroupSubHelper(
+    'bdwater',
+    '生日浇水通知',
+    BIRTHDAY_NOTIFY_REGIONS,
+    region_storage_names=BIRTHDAY_NOTIFY_REGION_NAMES,
+)
+bdwater_user_sub = SekaiUserSubHelper(
+    'bdwater',
+    '生日浇水@提醒',
+    BIRTHDAY_NOTIFY_REGIONS,
+    related_group_sub=bdwater_group_sub,
+    region_storage_names=BIRTHDAY_NOTIFY_REGION_NAMES,
 )
 
 
@@ -65,18 +90,27 @@ async def _birthday_table(ctx: SekaiHandlerContext, name: str):
         return None
 
 
-def _select_birthday_party(parties: list, cid: int | None, now: int, character_ids: dict | None = None) -> dict | None:
-    """优先进行中的活动，其次下一场；指定角色时不借用该角色往年记录。"""
+def _select_birthday_parties(parties: list, cid: int | None, now: int, character_ids: dict | None = None) -> list[dict]:
+    """优先返回进行中的活动，其次返回下一批同时间开启的活动；指定角色时不借用该角色往年记录。"""
     character_ids = character_ids or {}
     candidates = [row for row in parties if cid is None
                   or character_ids.get(row['gameCharacterUnitId'], row['gameCharacterUnitId']) == cid]
-    active = [row for row in candidates if row['startAt'] <= now <= row['closedAt']]
-    assert_and_reply(cid is not None or len(active) <= 1,
-                     '当前有多场生日浇水活动，请指定角色，例如 /生日浇水 hnm')
+    active = sorted(
+        (row for row in candidates if row['startAt'] <= now <= row['closedAt']),
+        key=lambda row: (row['startAt'], row['id']),
+    )
     if active:
-        return max(active, key=lambda row: row['startAt'])
-    upcoming = [row for row in candidates if row['startAt'] > now]
-    return min(upcoming, key=lambda row: row['startAt']) if upcoming else None
+        return [active[-1]] if cid is not None else active
+    upcoming = sorted(
+        (row for row in candidates if row['startAt'] > now),
+        key=lambda row: (row['startAt'], row['id']),
+    )
+    if not upcoming:
+        return []
+    if cid is not None:
+        return [upcoming[0]]
+    earliest_start = upcoming[0]['startAt']
+    return [row for row in upcoming if row['startAt'] == earliest_start]
 
 
 def _matching_birthday_party(party: dict, candidates: list) -> dict | None:
@@ -331,12 +365,6 @@ async def _birthday_rules(ctx: SekaiHandlerContext, party: dict):
         _birthday_table(ctx, 'birthdayPartyDeliveryRewards'),
     )
     return rewards, bonus_rows, delivery_rows
-
-
-async def _birthday_prepare(ctx: SekaiHandlerContext, uid: str | None, party: dict, rules_ctx=None):
-    """并行准备账号和规则；失败或取消时回收两条分支，保留原始异常。"""
-    account, rules = await _birthday_gather(_birthday_account(ctx, uid), _birthday_rules(rules_ctx or ctx, party))
-    return (*account, *rules)
 
 
 # ================================ 资源读取与请求内复用 ================================ #
@@ -899,40 +927,30 @@ async def _draw_birthday_rewards(data):
 
 # ================================ 页面准备与命令入口 ================================ #
 
-@resource_prepare_scope()
-async def compose_birthday_watering_image(ctx: SekaiHandlerContext, cid=None, target=None):
-    """通过原账号、MasterData 和资源层准备数据，绘制完整生日浇水页面。"""
-    uid = await get_player_bind_id(ctx, check_bind=False)
-    now = int(datetime.now().timestamp() * 1000)
-    parties, unit_rows, all_cards = await _birthday_gather(
-        _birthday_table(ctx, 'birthdayParties'),
-        ctx.md.game_character_units.get(),
-        ctx.md.cards.get(),
-    )
-    parties = parties or []
-    # 活动关联单元ID，卡牌与昵称使用角色ID；虚拟歌手的两种编号并不相同。
-    units = {row['id']: row for row in unit_rows}
-    party = _select_birthday_party(parties, cid, now, {key: row['gameCharacterId'] for key, row in units.items()})
-    cid = units[party['gameCharacterUnitId']]['gameCharacterId'] if party else cid or min(range(1, 27), key=lambda value: get_character_next_birthday_dt(ctx.region, value))
-    rules_ctx, reference, reference_schedule = ctx, False, None
-    if party is None:
-        matched = await _birthday_reference_party(ctx, parties, {key: row['gameCharacterId'] for key, row in units.items()}, cid, now)
-        if matched is not None:
-            rules_ctx, party, reference_schedule = matched
-            reference = True
-    cards = [row for row in all_cards if row['characterId'] == cid and row['cardRarityType'] == 'rarity_birthday']
-    assert_and_reply(cards, '暂无该角色的生日卡数据')
-    background_card = random.choice(cards)
-    unit = units[party['gameCharacterUnitId']] if party and not reference else next(row for row in units.values() if row['gameCharacterId'] == cid)
+async def _render_birthday_watering_single(
+    ctx: SekaiHandlerContext,
+    uid: str | None,
+    now: int,
+    target: int | None,
+    entry: dict,
+    account: tuple,
+    rules: tuple | None,
+    background: Image.Image,
+):
+    """使用已准备的账号、规则和背景图绘制单场生日浇水完整页面。"""
+    cid = entry['cid']
+    party = entry['party']
+    rules_ctx = entry['rules_ctx']
+    reference = entry['reference']
+    reference_schedule = entry['reference_schedule']
+    cards = entry['cards']
+    unit = entry['unit']
     data = dict(ctx=ctx, uid=uid, cid=cid, party=party, now=now, color=color_code_to_rgb(unit['colorCode']),
                 suite=None, capture=None, basic=None, avatar=None, images={}, resources={}, metadata={},
                 reference=reference, reference_schedule=reference_schedule)
     if party:
-        prepared, background = await _birthday_gather(
-            _birthday_prepare(ctx, uid, party, rules_ctx),
-            get_card_image(ctx, background_card, False, decode_in_pool=True),
-        )
-        suite, capture, basic, avatar, rewards, bonus_rows, delivery_rows = prepared
+        suite, capture, basic, avatar = account
+        rewards, bonus_rows, delivery_rows = rules
         if reference:
             rewards = {**rewards, 'preview': True, 'peer': rules_ctx}
         bonuses = [row for row in bonus_rows or [] if row['birthdayPartyId'] == party['id']]
@@ -940,10 +958,10 @@ async def compose_birthday_watering_image(ctx: SekaiHandlerContext, cid=None, ta
         threshold = next(iter(thresholds)) if len(thresholds) == 1 and next(iter(thresholds)) > 0 else None
         maximum = max((row['requirement'] for row in rewards['rows']), default=None)
         assert_and_reply(target is None or maximum is None or target <= maximum, f'本期最高奖励目标为 {maximum} 朵')
-        target = target if target is not None else maximum
+        resolved_target = target if target is not None else maximum
         prestart = reference or now < party['startAt']
         # 日服活动ID仅用于取规则，不能拿它查国服抓包中的同号进度。
-        state = _birthday_calculate(party, bonuses, threshold, target, suite, None if reference else capture, prestart, not suite and not capture)
+        state = _birthday_calculate(party, bonuses, threshold, resolved_target, suite, None if reference else capture, prestart, not suite and not capture)
         data.update(suite=suite, capture=capture, basic=basic, avatar=avatar, rewards=rewards, state=state, prestart=prestart)
         # 整期参考使用日服规则素材，避免逐次请求尚未实装的国服资源。
         material_ctx = rules_ctx if reference else ctx
@@ -959,7 +977,6 @@ async def compose_birthday_watering_image(ctx: SekaiHandlerContext, cid=None, ta
         data['flower'], dew = icons['flower'], icons['dew']
         await _prepare_birthday_display(data)
     else:
-        background = await get_card_image(ctx, background_card, False, decode_in_pool=True)
         pictures = await prepare_assets({card['id']: lambda card=card: get_card_full_thumbnail(ctx, card, False) for card in cards})
     with Canvas(bg=ImageBg(background)).set_padding(20) as canvas:
         with VSplit().set_w(1072).set_padding(16).set_sep(16).set_bg(roundrect_bg()).set_item_align('l'):
@@ -994,11 +1011,428 @@ async def compose_birthday_watering_image(ctx: SekaiHandlerContext, cid=None, ta
     return await canvas.get_img()
 
 
+@resource_prepare_scope()
+async def compose_birthday_watering_images(ctx: SekaiHandlerContext, cid=None, target=None) -> list[Image.Image]:
+    """按当前或下一批活动准备共享账号数据并绘制一张或多张完整生日浇水页面。"""
+    uid = await get_player_bind_id(ctx, check_bind=False)
+    now = int(datetime.now().timestamp() * 1000)
+    parties, unit_rows, all_cards = await _birthday_gather(
+        _birthday_table(ctx, 'birthdayParties'),
+        ctx.md.game_character_units.get(),
+        ctx.md.cards.get(),
+    )
+    parties = parties or []
+    # 活动关联单元ID，卡牌与昵称使用角色ID；虚拟歌手的两种编号并不相同。
+    units = {row['id']: row for row in unit_rows}
+    character_ids = {key: row['gameCharacterId'] for key, row in units.items()}
+    selected_parties = _select_birthday_parties(parties, cid, now, character_ids)
+    if selected_parties:
+        raw_targets = [(units[party['gameCharacterUnitId']]['gameCharacterId'], party) for party in selected_parties]
+    elif cid is not None:
+        raw_targets = [(cid, None)]
+    else:
+        next_birthdays = {value: get_character_next_birthday_dt(ctx.region, value) for value in range(1, 27)}
+        earliest_birthday = min(next_birthdays.values())
+        raw_targets = [(value, None) for value in range(1, 27) if next_birthdays[value] == earliest_birthday]
+
+    entries = []
+    for target_cid, party in raw_targets:
+        rules_ctx, reference, reference_schedule = ctx, False, None
+        if party is None:
+            matched = await _birthday_reference_party(ctx, parties, character_ids, target_cid, now)
+            if matched is not None:
+                rules_ctx, party, reference_schedule = matched
+                reference = True
+        cards = [row for row in all_cards if row['characterId'] == target_cid and row['cardRarityType'] == 'rarity_birthday']
+        assert_and_reply(cards, '暂无该角色的生日卡数据')
+        unit = units[party['gameCharacterUnitId']] if party and not reference else next(
+            row for row in units.values() if row['gameCharacterId'] == target_cid
+        )
+        entries.append(dict(
+            cid=target_cid,
+            party=party,
+            rules_ctx=rules_ctx,
+            reference=reference,
+            reference_schedule=reference_schedule,
+            cards=cards,
+            background_card=random.choice(cards),
+            unit=unit,
+        ))
+
+    # 多场同发时仅拉取一次用户账号抓包，与各场规则和背景图并行准备。
+    need_account = any(entry['party'] is not None for entry in entries)
+    prep_coroutines = [_birthday_account(ctx, uid) if need_account else asyncio.sleep(0, result=(None, None, None, None))]
+    for entry in entries:
+        prep_coroutines.append(
+            _birthday_rules(entry['rules_ctx'], entry['party'])
+            if entry['party'] is not None else asyncio.sleep(0, result=None)
+        )
+        prep_coroutines.append(get_card_image(ctx, entry['background_card'], False, decode_in_pool=True))
+    prep_results = await _birthday_gather(*prep_coroutines)
+    account = prep_results[0]
+
+    images = []
+    for index, entry in enumerate(entries):
+        rules = prep_results[1 + index * 2]
+        background = prep_results[2 + index * 2]
+        images.append(await _render_birthday_watering_single(
+            ctx, uid, now, target, entry, account, rules, background
+        ))
+    return images
+
+
+async def compose_birthday_watering_image(ctx: SekaiHandlerContext, cid=None, target=None):
+    """兼容单图调用方，返回首张生日浇水页面。"""
+    return (await compose_birthday_watering_images(ctx, cid, target))[0]
+
+
 birthday_watering = SekaiCmdHandler(['/生日浇水'], regions=['cn', 'jp'])
 birthday_watering.check_cdrate(cd).check_wblist(gbl)
 @birthday_watering.handle()
 async def _(ctx: SekaiHandlerContext):
     cid, target = _parse_birthday_args(ctx.get_args().strip())
     await ctx.block_region('birthday_watering')
-    image = await compose_birthday_watering_image(ctx, cid, target)
-    return await ctx.asend_reply_msg(await get_image_cq(image, low_quality=True, quality=85, subsampling=2))
+    images = await compose_birthday_watering_images(ctx, cid, target)
+    contents = [await get_image_cq(image, low_quality=True, quality=85, subsampling=2) for image in images]
+    return await ctx.asend_reply_msg(''.join(contents))
+
+
+# ================================ 自动提醒卡片与定时任务 ================================ #
+
+def _birthday_notify_range(start_ms: int, end_ms: int) -> str:
+    start_text = datetime.fromtimestamp(start_ms / 1000).strftime('%m-%d %H:%M')
+    end_text = datetime.fromtimestamp(end_ms / 1000).strftime('%m-%d %H:%M')
+    return f'{start_text} ~ {end_text}'
+
+
+def _birthday_notify_remain(target_ms: int, now_ms: int, start_ms: int | None = None) -> str:
+    if start_ms is not None and now_ms < start_ms:
+        delta = timedelta(milliseconds=start_ms - now_ms)
+        return f'{get_readable_timedelta(delta, precision="m")}后开始'
+    if now_ms >= target_ms:
+        return '已结束'
+    delta = timedelta(milliseconds=target_ms - now_ms)
+    precision = 'm' if delta < timedelta(hours=24) else 'h'
+    return f'剩余 {get_readable_timedelta(delta, precision=precision)}'
+
+
+def _birthday_notify_need_chara_suffix(parties: list[dict], party: dict, batch_count: int, now_ms: int) -> bool:
+    """判断不带角色后缀的 /生日浇水 在当前时段是否无法直接命中目标活动。"""
+    if batch_count > 1:
+        return True
+    pid = party['id']
+    for other in parties:
+        if other['id'] == pid:
+            continue
+        if other['startAt'] <= now_ms <= other['closedAt']:
+            return True
+        if now_ms < party['startAt'] and now_ms < other['startAt'] <= party['startAt']:
+            return True
+    return False
+
+
+def _birthday_notify_command(region: str, cid: int, need_suffix: bool) -> str:
+    base = '/生日浇水' if region == 'cn' else f'/{region}生日浇水'
+    nickname = get_character_first_nickname(cid) if need_suffix else None
+    return f'{base} {nickname}' if nickname else base
+
+
+def _draw_birthday_notify_reward_cell(image: Image.Image, quantity: int, res_size: int = 50):
+    with Frame().set_size((res_size, res_size + 14)):
+        ImageBox(image, size=(res_size, res_size), use_alphablend=True).set_offset(
+            (res_size // 2, res_size // 2)
+        ).set_offset_anchor('c')
+        TextBox(
+            f'x{quantity}',
+            TextStyle(font=DEFAULT_BOLD_FONT, size=12, color=(50, 50, 50)),
+        ).set_offset((res_size // 2, res_size + 12)).set_offset_anchor('b')
+
+
+async def _prepare_birthday_notify_item(
+    ctx: SekaiHandlerContext,
+    party: dict,
+    units: dict,
+    all_cards: list[dict],
+    now_ms: int,
+    need_suffix: bool,
+) -> dict:
+    """准备单场生日浇水提醒卡片所需的角色标识、卡面、累计奖励与最高称号。"""
+    unit = units[party['gameCharacterUnitId']]
+    cid = unit['gameCharacterId']
+    cards = [row for row in all_cards if row['characterId'] == cid and row['cardRarityType'] == 'rarity_birthday']
+    latest_card = cards[-1] if cards else None
+
+    async def load_banner():
+        if latest_card is None:
+            return UNKNOWN_IMG
+        return await get_card_image(ctx, latest_card, False, decode_in_pool=True)
+
+    rewards, banner_card, chara_icon = await _birthday_gather(
+        _birthday_rewards(ctx, party),
+        load_banner(),
+        run_in_pool_until_complete(
+            lambda cid=cid, unit_name=unit.get('unit'): get_chara_icon_by_chara_id(
+                cid=cid, unit=unit_name
+            ).convert('RGBA')
+        ),
+    )
+    maximum = max((row['requirement'] for row in rewards['rows']), default=None)
+    data = dict(
+        ctx=ctx,
+        cid=cid,
+        party=party,
+        now=now_ms,
+        suite=None,
+        capture=None,
+        rewards=rewards,
+        state=dict(target=maximum),
+        images={},
+        resources={},
+        metadata={},
+    )
+    if rewards['rows']:
+        await _birthday_prepare_tables(data, ctx)
+
+    label = await _birthday_icon(
+        data,
+        SekaiHandlerContext.from_region('jp'),
+        f'character/label_horizontal/chr_h_lb_{cid}.png',
+    )
+
+    totals, honors = {}, []
+    for row in rewards.get('rows', []):
+        if maximum is not None and row['requirement'] > maximum:
+            continue
+        for detail in rewards['boxes'][row['resourceBoxId']]['details']:
+            if detail['resourceType'] == 'honor':
+                honors.append((row['requirement'], detail))
+            else:
+                key = (detail['resourceType'], detail['resourceId'])
+                totals[key] = totals.get(key, 0) + detail['resourceQuantity']
+
+    reward_icons = []
+    for (kind, resource_id), quantity in totals.items():
+        name, picture = await _birthday_resource(data, kind, resource_id)
+        reward_icons.append((name, picture, quantity))
+
+    top_honor = None
+    if honors:
+        req_flowers, honor_item = honors[-1]
+        honor_pic = await _birthday_honor(data, honor_item)
+        if honor_pic is not None:
+            top_honor = (req_flowers, honor_pic)
+
+    return dict(
+        cid=cid,
+        party=party,
+        now=now_ms,
+        banner_card=banner_card,
+        chara_icon=chara_icon,
+        label=label,
+        reward_icons=reward_icons,
+        top_honor=top_honor,
+        cmd=_birthday_notify_command(ctx.region, cid, need_suffix),
+    )
+
+
+@resource_prepare_scope()
+async def compose_birthday_notify_image(
+    ctx: SekaiHandlerContext,
+    parties: list[dict],
+    stage: str,
+    title: str,
+    bg=SEKAI_BLUE_BG,
+    all_parties: list[dict] | None = None,
+    now_ms: int | None = None,
+):
+    """合成生日浇水主动推送提醒卡片，多场同批触发时合并为单张长图。"""
+    now_ms = int(datetime.now().timestamp() * 1000) if now_ms is None else now_ms
+    unit_rows, all_cards = await _birthday_gather(
+        ctx.md.game_character_units.get(),
+        ctx.md.cards.get(),
+    )
+    units = {row['id']: row for row in unit_rows}
+    scope_parties = all_parties if all_parties is not None else parties
+    items = []
+    for party in parties:
+        if party.get('gameCharacterUnitId') not in units:
+            continue
+        need_suffix = _birthday_notify_need_chara_suffix(scope_parties, party, len(parties), now_ms)
+        items.append(await _prepare_birthday_notify_item(ctx, party, units, all_cards, now_ms, need_suffix))
+
+    normal_col = (50, 50, 50)
+    alert_col = (175, 35, 35)
+    region_zone = timezone(timedelta(hours=REGION_UTC_OFFSET[ctx.region]))
+
+    with Canvas(bg=bg).set_padding(BG_PADDING) as canvas:
+        with VSplit().set_content_align('lt').set_item_align('lt').set_sep(16):
+            TextBox(
+                title,
+                TextStyle(font=DEFAULT_BOLD_FONT, size=24, color=(60, 20, 20)),
+            ).set_bg(roundrect_bg()).set_padding(16)
+
+            for item in items:
+                party = item['party']
+                year = datetime.fromtimestamp(party['birthdayStartAt'] / 1000, region_zone).year
+                month, day = get_character_birthday(item['cid'])
+                cmd = item['cmd']
+                drop_range = _birthday_notify_range(party['startAt'], party['birthdayStartAt'] - 1000)
+                drop_remain = _birthday_notify_remain(party['birthdayStartAt'], item['now'], party['startAt'])
+                water_range = _birthday_notify_range(party['startAt'], party['closedAt'])
+                water_remain = _birthday_notify_remain(party['closedAt'] + 1000, item['now'], party['startAt'])
+                line_drop = f'露滴掉落: {drop_range} ({drop_remain})'
+                line_water = f'浇水开放: {water_range} ({water_remain})'
+                if stage == 'start':
+                    line_hint = f'可以发送 {cmd} 查看个人进度与露滴需求'
+                elif stage == 'drop_end':
+                    line_hint = f'时间截止后将停止掉落生日露滴 | 可以发送 {cmd} 查看缺口'
+                else:
+                    line_hint = f'时间截止后将关闭浇水与领奖入口 | 可以发送 {cmd} 查看进度'
+
+                with Frame().set_bg(roundrect_bg()).set_padding(16):
+                    with VSplit().set_content_align('l').set_item_align('l').set_sep(10):
+                        with HSplit().set_w(750).set_sep(10).set_item_align('c').set_content_align('l'):
+                            ImageBox(item['chara_icon'], size=(34, 34), use_alphablend=True)
+                            ImageBox(item['label'], size=(None, 24))
+                            TextBox(
+                                f'{year} 年生日浇水（{month}月{day}日）',
+                                TextStyle(font=DEFAULT_BOLD_FONT, size=20, color=(20, 20, 20)),
+                            )
+
+                        with HSplit().set_sep(14).set_item_align('c').set_content_align('l'):
+                            ImageBox(item['banner_card'], size=(180, 104), image_size_mode='fill', shadow=True)
+                            with VSplit().set_w(556).set_content_align('l').set_item_align('l').set_sep(9):
+                                TextBox(
+                                    line_drop,
+                                    TextStyle(
+                                        font=DEFAULT_BOLD_FONT if stage == 'drop_end' else DEFAULT_FONT,
+                                        size=17,
+                                        color=alert_col if stage == 'drop_end' else normal_col,
+                                    ),
+                                )
+                                TextBox(
+                                    line_water,
+                                    TextStyle(
+                                        font=DEFAULT_BOLD_FONT if stage == 'water_end' else DEFAULT_FONT,
+                                        size=17,
+                                        color=alert_col if stage == 'water_end' else normal_col,
+                                    ),
+                                )
+                                TextBox(line_hint, TextStyle(font=DEFAULT_FONT, size=16, color=(75, 80, 92)))
+
+                        if item['reward_icons'] or item['top_honor']:
+                            with HSplit().set_content_align('t').set_item_align('t').set_sep(22):
+                                if item['reward_icons']:
+                                    with VSplit().set_content_align('l').set_item_align('l').set_sep(6):
+                                        TextBox('累计奖励', TextStyle(font=DEFAULT_BOLD_FONT, size=17, color=normal_col))
+                                        with HSplit().set_sep(6).set_item_align('c'):
+                                            for _, pic, qty in item['reward_icons'][:8]:
+                                                _draw_birthday_notify_reward_cell(pic, qty, res_size=50)
+
+                                if item['top_honor']:
+                                    req_flowers, honor_pic = item['top_honor']
+                                    with VSplit().set_content_align('l').set_item_align('l').set_sep(6):
+                                        TextBox(
+                                            f'最高称号（{req_flowers}朵）',
+                                            TextStyle(font=DEFAULT_BOLD_FONT, size=17, color=normal_col),
+                                        )
+                                        ImageBox(honor_pic, size=(240, None))
+
+    add_watermark(canvas, get_redesigned_watermark())
+    return await canvas.get_img()
+
+
+def _collect_birthday_notify_parties(
+    parties: list[dict],
+    stage: str,
+    notified_ids: set[int],
+    now: datetime,
+) -> list[dict]:
+    """筛选当前轮询窗口内尚未提醒的生日浇水活动。"""
+    matched = []
+    for party in sorted(parties, key=lambda row: (row['startAt'], row['id'])):
+        pid = party['id']
+        if pid in notified_ids:
+            continue
+        start_dt = datetime.fromtimestamp(party['startAt'] / 1000)
+        drop_end_dt = datetime.fromtimestamp(party['birthdayStartAt'] / 1000)
+        water_end_dt = datetime.fromtimestamp((party['closedAt'] + 1000) / 1000)
+        if stage == 'start':
+            if now > start_dt:
+                continue
+            if start_dt - now <= BIRTHDAY_START_NOTIFY_BEFORE:
+                matched.append(party)
+        elif stage == 'drop_end':
+            if now > drop_end_dt or start_dt > now:
+                continue
+            if drop_end_dt - now <= BIRTHDAY_END_NOTIFY_BEFORE:
+                matched.append(party)
+        elif stage == 'water_end':
+            if now > water_end_dt or start_dt > now:
+                continue
+            if water_end_dt - now <= BIRTHDAY_END_NOTIFY_BEFORE:
+                matched.append(party)
+    return matched
+
+
+@repeat_with_interval(60, '生日浇水自动提醒', logger)
+async def birthday_watering_notify():
+    """按区服巡检生日浇水开启、露滴掉落截止和浇水开放截止节点，并向订阅群推送提醒。"""
+    notified: Dict[str, Dict[str, List[int]]] = file_db.get('notified_birthday_watering', {})
+    updated = False
+
+    for region in BIRTHDAY_NOTIFY_REGIONS:
+        target_groups = [group_id for group_id in bdwater_group_sub.get_all(region) if gbl.check_id(group_id)]
+        if not target_groups:
+            continue
+
+        ctx = SekaiHandlerContext.from_region(region)
+        region_name = get_region_name(region)
+        parties = await _birthday_table(ctx, 'birthdayParties') or []
+        if not parties:
+            continue
+
+        now = datetime.now()
+        now_ms = int(now.timestamp() * 1000)
+        for stage, title_template, bg in BIRTHDAY_NOTIFY_STAGES:
+            notified_ids = set(notified.get(stage, {}).get(region, []))
+            stage_parties = _collect_birthday_notify_parties(parties, stage, notified_ids, now)
+            if not stage_parties:
+                continue
+
+            party_ids = [party['id'] for party in stage_parties]
+            title = title_template.format(region_name=region_name)
+            try:
+                logger.info(f'发送 {region} 的 {len(stage_parties)} 个生日浇水提醒 ({stage}): {party_ids}')
+                img = await compose_birthday_notify_image(
+                    ctx,
+                    stage_parties,
+                    stage,
+                    title,
+                    bg=bg,
+                    all_parties=parties,
+                    now_ms=now_ms,
+                )
+                msg = await get_image_cq(img)
+            except Exception:
+                logger.print_exc(f'生成 {region} 的生日浇水提醒图 ({stage}) 失败: {party_ids}')
+                continue
+
+            for group_id in target_groups:
+                try:
+                    group_msg = msg
+                    for uid in bdwater_user_sub.get_all(region, group_id):
+                        group_msg += f'[CQ:at,qq={uid}] '
+                    await send_group_msg_by_bot(group_id, group_msg.strip())
+                except Exception:
+                    logger.print_exc(f'发送 {region} 的生日浇水提醒 ({stage}) 到群 {group_id} 失败')
+                    continue
+
+            stage_record = notified.setdefault(stage, {}).setdefault(region, [])
+            for pid in party_ids:
+                if pid not in stage_record:
+                    stage_record.append(pid)
+            updated = True
+
+    if updated:
+        file_db.set('notified_birthday_watering', notified)
