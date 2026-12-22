@@ -230,24 +230,30 @@ class ExpirableCache:
     def __init__(self, default_expire_seconds: int | ConfigItem):
         self.cache: dict[Any, tuple[Any, datetime]] = {}
         self.default_expire_seconds = default_expire_seconds
-    
+        self._last_purge_at: datetime = datetime.min
+
     def get(self, key: Any) -> Any | None:
-        for k in list(self.cache.keys()):
-            if self.cache[k][1] <= datetime.now():
-                del self.cache[k]
-        if key in self.cache:
-            value, expire_time = self.cache[key]
-            if expire_time > datetime.now():
-                return value
-            else:
-                del self.cache[key]
+        entry = self.cache.get(key)
+        if entry is None:
+            return None
+        value, expire_time = entry
+        if expire_time > datetime.now():
+            return value
+        self.cache.pop(key, None)
         return None
 
     def set(self, key: Any, value: Any, expire_seconds: int | None = None):
+        now = datetime.now()
+        # 仅在缓存规模较大且距上次清理超过 60 秒时批量淘汰过期项，避免每次读取全表扫描。
+        if len(self.cache) >= 256 and (now - self._last_purge_at).total_seconds() >= 60:
+            for k in [k for k, (_, exp) in self.cache.items() if exp <= now]:
+                self.cache.pop(k, None)
+            self._last_purge_at = now
         expire_seconds = expire_seconds or get_cfg_or_value(self.default_expire_seconds)
-        self.cache[key] = (value, datetime.now() + timedelta(seconds=expire_seconds))
+        self.cache[key] = (value, now + timedelta(seconds=expire_seconds))
 
 _group_member_name_cache = ExpirableCache(global_config.item('group_member_name_cache_expire_seconds'))
+_group_member_list_cache = ExpirableCache(global_config.item('group_member_name_cache_expire_seconds'))
 _stranger_name_cache = ExpirableCache(global_config.item('stranger_name_cache_expire_seconds'))
 _group_name_cache = ExpirableCache(global_config.item('group_name_cache_expire_seconds'))
 _bot_group_cache = ExpirableCache(global_config.item('bot_group_cache_expire_seconds'))
@@ -262,20 +268,121 @@ def get_user_name_by_event(event_or_reply: MessageEvent | Reply) -> str:
     if card:
         return card
     return nickname or str(event_or_reply.user_id)
-    
+
 async def get_group_member_name(group_id: int, user_id: int) -> str:
     """
     调用API获取群聊中的用户名（带缓存） 如果有群名片则返回群名片 否则返回昵称
     """
-    global _group_member_name_cache
-    key = (group_id, user_id)
+    global _group_member_name_cache, _group_member_list_cache
+    gid = int(group_id)
+    uid = int(user_id)
+    key = (gid, uid)
     if cache := _group_member_name_cache.get(key):
         return cache
-    bot = await aget_group_bot(group_id, raise_exc=True)
-    info = await bot.call_api('get_group_member_info', **{'group_id': int(group_id), 'user_id': int(user_id)})
-    name = info.get('card') or info.get('nickname', str(user_id))
+    if (member_map := _group_member_list_cache.get(gid)) and uid in member_map:
+        return member_map[uid]
+    bot = await aget_group_bot(gid, raise_exc=True)
+    info = await bot.call_api('get_group_member_info', **{'group_id': gid, 'user_id': uid})
+    name = info.get('card') or info.get('nickname') or str(uid)
     _group_member_name_cache.set(key, name)
     return name
+
+
+async def get_group_member_names(
+    group_id: int,
+    user_ids: List[int | str],
+    fallback_names: Optional[Dict[int | str, str]] = None,
+) -> Dict[int, str]:
+    """批量获取群成员展示名，优先复用群成员列表缓存以消除逐人 RPC。
+
+    单次拉取全群成员列表并按群缓存；不在当前群成员列表中的已退群成员直接回退
+    fallback_names（如消息库历史昵称）或 QQ 号，不再逐个发必然失败的成员详情请求。
+    仅当全群成员列表拉取失败时，对无历史回退名的成员降级为有限并发查询。
+    """
+    gid = int(group_id)
+    target_uids: list[int] = []
+    seen_uids: set[int] = set()
+    for raw_uid in user_ids:
+        uid = int(raw_uid)
+        if uid not in seen_uids:
+            seen_uids.add(uid)
+            target_uids.append(uid)
+    if not target_uids:
+        return {}
+
+    fallbacks: dict[int, str] = {}
+    if fallback_names:
+        for raw_uid, raw_name in fallback_names.items():
+            if raw_name:
+                fallbacks[int(raw_uid)] = str(raw_name)
+
+    member_map = _group_member_list_cache.get(gid)
+    if member_map is None:
+        # 全部目标已命中单点缓存时无需拉取全群列表。
+        cached_all: dict[int, str] = {}
+        for uid in target_uids:
+            cached = _group_member_name_cache.get((gid, uid))
+            if cached:
+                cached_all[uid] = cached
+        if len(cached_all) == len(target_uids):
+            return cached_all
+
+        bot = await aget_group_bot(gid, raise_exc=False)
+        if bot is not None:
+            try:
+                members = await get_group_users(bot, gid)
+                if isinstance(members, list) and members:
+                    parsed: dict[int, str] = {}
+                    for info in members:
+                        if not isinstance(info, dict) or info.get('user_id') is None:
+                            continue
+                        try:
+                            muid = int(info['user_id'])
+                        except (TypeError, ValueError):
+                            continue
+                        parsed[muid] = info.get('card') or info.get('nickname') or str(muid)
+                    if parsed:
+                        _group_member_list_cache.set(gid, parsed)
+                        member_map = parsed
+            except Exception as e:
+                utils_logger.warning(f'批量获取群 {gid} 成员列表失败，回退历史昵称或并发查询: {get_exc_desc(e)}')
+
+        if member_map is None:
+            result: dict[int, str] = {}
+            missing_uids: list[int] = []
+            for uid in target_uids:
+                if uid in cached_all:
+                    result[uid] = cached_all[uid]
+                elif uid in fallbacks:
+                    result[uid] = fallbacks[uid]
+                else:
+                    missing_uids.append(uid)
+            if missing_uids and bot is not None:
+                sem = asyncio.Semaphore(8)
+
+                async def fetch_one(uid: int) -> tuple[int, str]:
+                    async with sem:
+                        try:
+                            return uid, await get_group_member_name(gid, uid)
+                        except Exception:
+                            return uid, str(uid)
+
+                for uid, name in await asyncio.gather(*(fetch_one(uid) for uid in missing_uids)):
+                    result[uid] = name
+            else:
+                for uid in missing_uids:
+                    result[uid] = str(uid)
+            return result
+
+    return {
+        uid: (
+            member_map.get(uid)
+            or _group_member_name_cache.get((gid, uid))
+            or fallbacks.get(uid)
+            or str(uid)
+        )
+        for uid in target_uids
+    }
 
 async def get_group_ids(bot: Bot, refresh: bool = False) -> set[int]:
     """

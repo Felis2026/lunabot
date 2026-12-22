@@ -9,84 +9,104 @@ DB_PATH = "data/record/record.sqlite"
 MSG_TABLE_NAME  = "msg_{}"
 
 _conn: aiosqlite.Connection = None         # 连接
-_created_table_group_ids = set()             # 是否创建过表
+_created_table_group_ids = set()             # 是否已建表并校验过索引
+_db_lock = asyncio.Lock()                    # 保护单连接上的 DDL 与写事务边界
 
-# 获得连接 
+
+async def _ensure_group_table_and_indexes(conn: aiosqlite.Connection, gid: int) -> None:
+    """确保指定群的消息表及时间、成员、消息 ID 索引已建立。"""
+    table = MSG_TABLE_NAME.format(gid)
+    await conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS {table} (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            time INTEGER,
+            msg_id INTEGER,
+            user_id INTEGER,
+            nickname TEXT,
+            content TEXT
+        )
+    """)
+    await conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_time ON {table}(time)")
+    await conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_user_time ON {table}(user_id, time)")
+    await conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_msg_id ON {table}(msg_id)")
+
+
+# 获得连接
 async def get_conn(group_id: int | list[int]):
     global _conn, _created_table_group_ids
-    if _conn is None:
-        create_parent_folder(DB_PATH)
-        _conn = await aiosqlite.connect(DB_PATH)
-        logger.info(f"连接sqlite数据库 {DB_PATH} 成功")
+    gids = [int(group_id)] if isinstance(group_id, (int, str)) else [int(g) for g in group_id]
+    if _conn is not None and all(gid in _created_table_group_ids for gid in gids):
+        return _conn
 
-    # 创建消息表 (ID, 时间戳, 消息ID, 用户ID, 昵称, json内容)
-    table_created = False
-    if isinstance(group_id, int):
-        group_id = [group_id]
-    for gid in group_id:
-        if gid not in _created_table_group_ids:
-            await _conn.execute(f"""
-                CREATE TABLE IF NOT EXISTS {MSG_TABLE_NAME.format(gid)} (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    time INTEGER,
-                    msg_id INTEGER,
-                    user_id INTEGER,
-                    nickname TEXT,
-                    content TEXT
-                )
-            """)
-            _created_table_group_ids.add(gid)
-            table_created = True
-    if table_created:
-        await _conn.commit()
+    async with _db_lock:
+        if _conn is None:
+            create_parent_folder(DB_PATH)
+            _conn = await aiosqlite.connect(DB_PATH)
+            logger.info(f"连接sqlite数据库 {DB_PATH} 成功")
+
+        newly_ready: list[int] = []
+        for gid in gids:
+            if gid not in _created_table_group_ids:
+                await _ensure_group_table_and_indexes(_conn, gid)
+                newly_ready.append(gid)
+        if newly_ready:
+            await _conn.commit()
+            # 事务提交后再登记就绪状态，避免异常回滚后跳过建表或建索引。
+            _created_table_group_ids.update(newly_ready)
 
     return _conn
 
+
 # 插入到消息表
 async def insert_msg(group_id, time: datetime, msg_id: int, user_id: int, nickname: str, msg: dict):
-    time = time.timestamp()
+    gid = int(group_id)
+    ts = time.timestamp()
     content = dumps_json(msg)
 
-    conn = await get_conn(group_id)
+    conn = await get_conn(gid)
     insert_query = f'''
-        INSERT INTO {MSG_TABLE_NAME.format(group_id)} (time, msg_id, user_id, nickname, content)
+        INSERT INTO {MSG_TABLE_NAME.format(gid)} (time, msg_id, user_id, nickname, content)
         VALUES (?, ?, ?, ?, ?)
     '''
-    await conn.execute(insert_query, (time, msg_id, user_id, nickname, content))
-    await conn.commit()
-    logger.debug(f"插入消息 {msg_id} 到 {MSG_TABLE_NAME.format(group_id)} 表")
+    async with _db_lock:
+        await conn.execute(insert_query, (ts, msg_id, user_id, nickname, content))
+        await conn.commit()
+    logger.debug(f"插入消息 {msg_id} 到 {MSG_TABLE_NAME.format(gid)} 表")
+
 
 # 插入多条消息到消息表
 async def insert_msgs(msgs: list):
     group_id_msgs = {}
     for msg in msgs:
-        group_id = msg['group_id']
-        group_id_msgs.setdefault(group_id, []).append(msg)
-    
+        gid = int(msg['group_id'])
+        group_id_msgs.setdefault(gid, []).append(msg)
+
     conn = await get_conn(list(group_id_msgs.keys()))
 
-    for group_id, group_msgs in group_id_msgs.items():
-        insert_query = f'''
-            INSERT INTO {MSG_TABLE_NAME.format(group_id)} (time, msg_id, user_id, nickname, content)
-            VALUES (?, ?, ?, ?, ?)
-        '''
-        values = []
-        for msg in group_msgs:
-            time = msg['time'].timestamp()
-            msg_id = msg['msg_id']
-            user_id = msg['user_id']
-            nickname = msg['nickname']
-            content = dumps_json(msg['msg'])
-            values.append((time, msg_id, user_id, nickname, content))
-        await conn.executemany(insert_query, values)
-
-    await conn.commit()
+    async with _db_lock:
+        for gid, group_msgs in group_id_msgs.items():
+            insert_query = f'''
+                INSERT INTO {MSG_TABLE_NAME.format(gid)} (time, msg_id, user_id, nickname, content)
+                VALUES (?, ?, ?, ?, ?)
+            '''
+            values = []
+            for msg in group_msgs:
+                values.append((
+                    msg['time'].timestamp(),
+                    msg['msg_id'],
+                    msg['user_id'],
+                    msg['nickname'],
+                    dumps_json(msg['msg']),
+                ))
+            await conn.executemany(insert_query, values)
+        await conn.commit()
 
 
 async def rollback_conn():
     global _conn
-    if _conn is not None:
-        await _conn.rollback()
+    async with _db_lock:
+        if _conn is not None:
+            await _conn.rollback()
 
 
 # 消息表row转换为返回值
@@ -205,5 +225,83 @@ async def query_msg_before(group_id: int, time: datetime, limit: int):
     rows = await cursor.fetchall()
     await cursor.close()
     logger.debug(f"获取 {MSG_TABLE_NAME.format(group_id)} 表中的 时间在 {time} 之前的 {limit} 条消息 {len(rows)} 条")
+    return [msg_row_to_ret(row) for row in rows]
+
+
+def _build_json_like_pattern(keyword: str) -> str:
+    """将关键词转为匹配 JSON 文本列的 LIKE 模式，保留引号和反斜杠转义并转义通配符。"""
+    json_literal = orjson.dumps(keyword).decode("utf-8")[1:-1]
+    escaped = (
+        json_literal.replace("\\", "\\\\")
+        .replace("%", "\\%")
+        .replace("_", "\\_")
+    )
+    return f"%{escaped}%"
+
+
+async def query_msg_daily_counts(
+    group_id: int,
+    start_time: datetime,
+    end_time: datetime,
+    user_id: int | None = None,
+) -> dict[str, tuple[int, int]]:
+    """按本地日期聚合区间内每日群总消息数，传入 user_id 时同步聚合该成员每日消息数。"""
+    gid = int(group_id)
+    conn = await get_conn(gid)
+    table = MSG_TABLE_NAME.format(gid)
+    start_ts, end_ts = start_time.timestamp(), end_time.timestamp()
+
+    if user_id is None:
+        query = f'''
+            SELECT date(time, 'unixepoch', 'localtime') AS day, COUNT(*)
+            FROM {table}
+            WHERE time >= ? AND time <= ?
+            GROUP BY day
+        '''
+        cursor = await conn.execute(query, (start_ts, end_ts))
+        rows = await cursor.fetchall()
+        await cursor.close()
+        return {row[0]: (int(row[1]), 0) for row in rows if row[0]}
+
+    query = f'''
+        SELECT date(time, 'unixepoch', 'localtime') AS day,
+               COUNT(*),
+               SUM(CASE WHEN user_id = ? THEN 1 ELSE 0 END)
+        FROM {table}
+        WHERE time >= ? AND time <= ?
+        GROUP BY day
+    '''
+    cursor = await conn.execute(query, (int(user_id), start_ts, end_ts))
+    rows = await cursor.fetchall()
+    await cursor.close()
+    return {row[0]: (int(row[1]), int(row[2] or 0)) for row in rows if row[0]}
+
+
+async def query_msg_by_range_filtered(
+    group_id: int,
+    start_time: datetime,
+    end_time: datetime,
+    keywords: list[str] | tuple[str, ...],
+) -> list[dict]:
+    """按时间范围结合关键词 LIKE 粗筛消息，降低长周期词频统计的 JSON 解析开销。"""
+    clean_keywords = [kw for kw in keywords if kw]
+    if not clean_keywords:
+        return []
+    gid = int(group_id)
+    conn = await get_conn(gid)
+    table = MSG_TABLE_NAME.format(gid)
+    like_clauses = " OR ".join("content LIKE ? ESCAPE '\\'" for _ in clean_keywords)
+    params = [
+        start_time.timestamp(),
+        end_time.timestamp(),
+        *(_build_json_like_pattern(kw) for kw in clean_keywords),
+    ]
+    query = f'''
+        SELECT * FROM {table}
+        WHERE time >= ? AND time <= ? AND ({like_clauses})
+    '''
+    cursor = await conn.execute(query, params)
+    rows = await cursor.fetchall()
+    await cursor.close()
     return [msg_row_to_ret(row) for row in rows]
 

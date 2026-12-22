@@ -4,13 +4,15 @@ from datetime import datetime, timedelta
 import io
 import math
 from pathlib import Path
+import threading
 from typing import Optional
 
 import jieba
 import jieba.posseg as pseg
 import matplotlib
+from matplotlib.backends.backend_agg import FigureCanvasAgg
 import matplotlib.dates as mdates
-from matplotlib import pyplot as plt
+from matplotlib.figure import Figure
 from PIL import Image, ImageDraw
 import wordcloud
 
@@ -23,7 +25,6 @@ file_db = get_file_db("data/sta/db.json", logger)
 FONT_NAME = global_config.get("font.name")
 FONT_PATH = global_config.get("font.path")
 
-plt.switch_backend("agg")
 matplotlib.rcParams["font.family"] = [FONT_NAME]
 matplotlib.rcParams["axes.unicode_minus"] = False
 
@@ -64,13 +65,15 @@ STA_WC_PALETTE = (
 
 last_userwords = []
 jieba_inited = False
+_jieba_lock = threading.Lock()
+STA_AVATAR_DOWNLOAD_TIMEOUT_SECONDS = 8.0
 
 
 def _sta_text_style(size: int, bold: bool = False, color=STA_INK_PRIMARY) -> TextStyle:
     return TextStyle(DEFAULT_BOLD_FONT if bold else DEFAULT_FONT, size, color)
 
 
-def _style_bar_axes(ax: plt.Axes, ylabel: str = "消息数") -> None:
+def _style_bar_axes(ax, ylabel: str = "消息数") -> None:
     """统一柱状图坐标轴样式，隐藏上右边框并添加柔和横向网格。"""
     ax.grid(axis="y", linestyle="--", linewidth=0.6, color="#64748B", alpha=0.25)
     ax.set_axisbelow(True)
@@ -198,19 +201,34 @@ def _layout_pie_labels(mid_angles: list[float], cx: int, cy: int, radius: int, p
     return placed
 
 
-async def _fetch_pie_avatars(gid, pie_users) -> dict[int, Optional[Image.Image]]:
-    """预先下载环形图所需头像，获取失败时返回 None 以回退为色点标记。"""
+async def _fetch_pie_avatars(
+    gid,
+    pie_users,
+    *,
+    timeout: Optional[float] = None,
+) -> dict[int, Optional[Image.Image]]:
+    """并发下载环形图所需头像，单个请求超时或失败时返回 None 回退为色点标记。"""
     bot = await aget_group_bot(gid, raise_exc=False)
-    avatars: dict[int, Optional[Image.Image]] = {}
-    for uid in pie_users:
-        if uid == "其他" or bot is None:
-            continue
+    if bot is None:
+        return {}
+    target_uids = [uid for uid in pie_users if uid != "其他"]
+    if not target_uids:
+        return {}
+    effective_timeout = STA_AVATAR_DOWNLOAD_TIMEOUT_SECONDS if timeout is None else timeout
+
+    async def fetch_one(uid) -> tuple[int, Optional[Image.Image]]:
         try:
-            avatars[uid] = await download_avatar(bot, uid, circle=True)
+            img = await asyncio.wait_for(download_avatar(bot, uid, circle=True), timeout=effective_timeout)
+            return uid, img
+        except asyncio.TimeoutError:
+            logger.warning(f"获取{uid}头像超时({effective_timeout:.1f}s)，回退色点标记")
+            return uid, None
         except Exception:
             logger.print_exc(f"获取{uid}头像失败")
-            avatars[uid] = None
-    return avatars
+            return uid, None
+
+    results = await asyncio.gather(*(fetch_one(uid) for uid in target_uids))
+    return dict(results)
 
 
 def _build_pie_frame(
@@ -279,30 +297,48 @@ async def get_pie_frame(gid, date_str, recs, topk_user: list[int], topk_name: li
 
 # ================================ 词云与词典 ================================ #
 
-def reset_jieba():
-    """根据数据库中的自定义词和停用词重新初始化结巴分词词典。"""
+def _apply_jieba_dict_locked(userwords: list[str], stopwords: list[str]) -> None:
+    """在持有 _jieba_lock 的前提下完成词典初始化与用户词加载。"""
     global last_userwords, jieba_inited
     jieba.initialize()
     for word in last_userwords:
         jieba.del_word(word)
-
-    userwords = file_db.get("userwords", [])
-    stopwords = file_db.get("stopwords", [])
-    userwords = list(set(word.strip() for word in userwords if word not in stopwords and word.strip() != ""))
-    stopwords = list(set(word.strip() for word in stopwords if word.strip() != ""))
-    file_db.set("stopwords", stopwords)
-    file_db.set("userwords", userwords)
-
     jieba.load_userdict(io.StringIO("\n".join(f"{word} n" for word in userwords)))
-    last_userwords = userwords
+    last_userwords = list(userwords)
     jieba_inited = True
     logger.info(f"jieba已重置 用户词数:{len(userwords)} 停用词数:{len(stopwords)}")
 
 
+def _read_normalized_word_lists() -> tuple[list[str], list[str]]:
+    """在主协程读取并归一化词表写回 file_db，供后台线程只读使用。"""
+    raw_userwords = file_db.get("userwords", [])
+    raw_stopwords = file_db.get("stopwords", [])
+    stopwords = list(set(word.strip() for word in raw_stopwords if word.strip() != ""))
+    stop_set = set(stopwords)
+    userwords = list(set(word.strip() for word in raw_userwords if word.strip() not in stop_set and word.strip() != ""))
+    if userwords != raw_userwords:
+        file_db.set("userwords", userwords)
+    if stopwords != raw_stopwords:
+        file_db.set("stopwords", stopwords)
+    return userwords, stopwords
+
+
+def reset_jieba():
+    """根据数据库中的自定义词和停用词重新初始化结巴分词词典。"""
+    userwords, stopwords = _read_normalized_word_lists()
+    with _jieba_lock:
+        _apply_jieba_dict_locked(userwords, stopwords)
+
+
 def init_jieba():
-    global jieba_inited
     if not jieba_inited:
         reset_jieba()
+
+
+def _snapshot_word_filters() -> tuple[frozenset[str], frozenset[str]]:
+    """在主协程读取只读词表快照，把耗时的 jieba 词典首次加载留给后台线程。"""
+    userwords, stopwords = _read_normalized_word_lists()
+    return frozenset(userwords), frozenset(stopwords)
 
 
 def _format_word_contrib(
@@ -340,27 +376,36 @@ def _format_word_contrib(
     return f"{truncate(kept[0][0], 10)} {kept[0][1]}%"
 
 
-def _build_wordcloud_data(recs, users, names) -> Tuple[Image.Image, list[tuple[str, str]]]:
+def _build_wordcloud_data(
+    recs,
+    users,
+    names,
+    *,
+    userwords: Optional[frozenset[str]] = None,
+    stopwords: Optional[frozenset[str]] = None,
+) -> Tuple[Image.Image, list[tuple[str, str]]]:
     """生成 2 倍分辨率全横向词云及前三热词的成员贡献行列表。"""
     logger.info("开始绘制词云图")
-    init_jieba()
-
-    userwords = set(file_db.get("userwords", []))
-    stopwords = set(file_db.get("stopwords", []))
+    if userwords is None or stopwords is None:
+        userwords, stopwords = _snapshot_word_filters()
 
     all_words: dict[str, int] = {}
     word_user_count: dict[str, dict] = {}
-    for rec in recs:
-        msg = extract_text(rec["msg"])
-        nouns = []
-        for word, flag in pseg.cut(msg):
-            if word in userwords or (flag.startswith("n") and word not in stopwords and len(word) > 1):
-                nouns.append(word)
-        for noun in nouns:
-            all_words[noun] = all_words.get(noun, 0) + 1
-            user_map = word_user_count.setdefault(noun, {})
-            uid = rec["user_id"]
-            user_map[uid] = user_map.get(uid, 0) + 1
+    # 持锁完成首次词典加载与切词，避免在事件循环阻塞加载也防止并发重置词典竞态。
+    with _jieba_lock:
+        if not jieba_inited:
+            _apply_jieba_dict_locked(list(userwords), list(stopwords))
+        for rec in recs:
+            msg = extract_text(rec["msg"])
+            nouns = []
+            for word, flag in pseg.cut(msg):
+                if word in userwords or (flag.startswith("n") and word not in stopwords and len(word) > 1):
+                    nouns.append(word)
+            for noun in nouns:
+                all_words[noun] = all_words.get(noun, 0) + 1
+                user_map = word_user_count.setdefault(noun, {})
+                uid = rec["user_id"]
+                user_map[uid] = user_map.get(uid, 0) + 1
 
     word_topk = 3
     word_user_topk = 4
@@ -407,7 +452,7 @@ def draw_wordcloud(gid, date_str, recs, users, names) -> Tuple[Image.Image, str]
 
 # ================================ 活跃柱状图 ================================ #
 
-def draw_plot(gid, date_str, ax: plt.Axes, recs, interval, topk_user, topk_name):
+def draw_plot(gid, date_str, ax, recs, interval, topk_user, topk_name):
     """在指定坐标轴绘制全天分时段消息与图片消息柱状图。"""
     logger.info("开始绘制分时段活跃图")
     n_bins = max(1, int(24 * 60 / interval))
@@ -435,7 +480,7 @@ def draw_plot(gid, date_str, ax: plt.Axes, recs, interval, topk_user, topk_name)
     ax.legend(frameon=False, fontsize=9.5, loc="upper left", ncol=2)
 
 
-def draw_long_sta_date_count_plot(gid, date_str, ax: plt.Axes, topk_user, topk_name, recs):
+def draw_long_sta_date_count_plot(gid, date_str, ax, topk_user, topk_name, recs):
     """在指定坐标轴绘制长周期统计的每日消息总量柱状图。"""
     logger.info("开始绘制长周期每日活跃图")
     if not recs:
@@ -464,8 +509,10 @@ def draw_long_sta_date_count_plot(gid, date_str, ax: plt.Axes, topk_user, topk_n
 
 
 def _render_transparent_plot(plot_fn, figsize: tuple[float, float]) -> Image.Image:
-    """使用独立透明画布渲染 matplotlib 图表并确保关闭 figure 释放内存。"""
-    fig, ax = plt.subplots(figsize=figsize, dpi=160)
+    """使用独立 Figure 与 Agg 画布渲染透明图表，脱离全局 pyplot 状态以支持线程并发。"""
+    fig = Figure(figsize=figsize, dpi=160)
+    FigureCanvasAgg(fig)
+    ax = fig.add_subplot(111)
     try:
         fig.patch.set_alpha(0.0)
         ax.patch.set_alpha(0.0)
@@ -473,7 +520,7 @@ def _render_transparent_plot(plot_fn, figsize: tuple[float, float]) -> Image.Ima
         fig.tight_layout(pad=0.6)
         return plt_fig_to_image(fig, transparent=True)
     finally:
-        plt.close(fig)
+        fig.clear()
 
 
 # ================================ 毛玻璃卡片组装 ================================ #
@@ -522,20 +569,42 @@ async def draw_sta(gid, recs, interval, topk1, topk2, user, name, date_str,
     inner_w = panel_w - 40
     active_members = len({rec["user_id"] for rec in recs})
 
-    plot_image = _render_transparent_plot(
-        lambda ax: draw_plot(gid, date_str, ax, recs, interval, user[:topk2], name[:topk2]),
-        figsize=(8.0, 3.1),
-    )
-    wc_img, rank_rows = _build_wordcloud_data(recs, user, name)
     pie_users, pie_names, pie_counts, pie_rates, total_msgs = _compute_pie_slices(recs, user[:topk1], name[:topk1])
-    ring_img, mid_angles = _render_donut_ring(pie_users, pie_rates, 140, 58)
-    avatars = await _fetch_pie_avatars(gid, pie_users)
+    userwords, stopwords = _snapshot_word_filters()
 
-    glass_outer = RoundRectBg(STA_GLASS_OUTER, STA_GLASS_RADIUS, blurglass=True)
-    glass_card = RoundRectBg(STA_GLASS_CARD, STA_GLASS_RADIUS, blurglass=True)
-    chip_bg = RoundRectBg(STA_CHIP_BG, 8)
+    # 头像下载与后台 CPU 图表/词云渲染并行执行，不阻塞事件循环。
+    avatar_task = asyncio.create_task(_fetch_pie_avatars(gid, pie_users))
 
+    def build_cpu_assets():
+        plot_img = _render_transparent_plot(
+            lambda ax: draw_plot(gid, date_str, ax, recs, interval, user[:topk2], name[:topk2]),
+            figsize=(8.0, 3.1),
+        )
+        try:
+            wc_image, rows = _build_wordcloud_data(recs, user, name, userwords=userwords, stopwords=stopwords)
+        except Exception:
+            plot_img.close()
+            raise
+        try:
+            donut_img, angles = _render_donut_ring(pie_users, pie_rates, 140, 58)
+        except Exception:
+            plot_img.close()
+            wc_image.close()
+            raise
+        return plot_img, wc_image, rows, donut_img, angles
+
+    plot_image = wc_img = ring_img = None
+    avatars: dict[int, Optional[Image.Image]] = {}
     try:
+        (plot_image, wc_img, rank_rows, ring_img, mid_angles), avatars = await asyncio.gather(
+            asyncio.to_thread(build_cpu_assets),
+            avatar_task,
+        )
+
+        glass_outer = RoundRectBg(STA_GLASS_OUTER, STA_GLASS_RADIUS, blurglass=True)
+        glass_card = RoundRectBg(STA_GLASS_CARD, STA_GLASS_RADIUS, blurglass=True)
+        chip_bg = RoundRectBg(STA_CHIP_BG, 8)
+
         with Canvas(bg=get_daylight_bg(STA_BG_PRESET, dt=dt)).set_padding(STA_BG_PADDING) as canvas:
             with VSplit().set_w(outer_w).set_padding(16).set_sep(14).set_item_align("l").set_bg(glass_outer):
                 # 顶栏毛玻璃面板
@@ -573,9 +642,13 @@ async def draw_sta(gid, recs, interval, topk1, topk2, user, name, date_str,
         logger.info("每日群聊统计图绘制完成")
         return await canvas.get_img()
     finally:
-        plot_image.close()
-        wc_img.close()
-        ring_img.close()
+        if not avatar_task.done():
+            avatar_task.cancel()
+        elif not avatar_task.cancelled() and avatar_task.exception() is None and not avatars:
+            avatars = avatar_task.result()
+        for img in (plot_image, wc_img, ring_img):
+            if img is not None:
+                img.close()
         for av in avatars.values():
             if av is not None:
                 av.close()
@@ -593,32 +666,58 @@ async def draw_sta_sum(gid, recs, interval, topk1, topk2, user, name, date_str,
     header_inner_w = full_w - 40
     active_members = len({rec["user_id"] for rec in recs})
 
-    wc_img, rank_rows = _build_wordcloud_data(recs, user, name)
-    # 按两行 2×2 等高卡片排布，确保中间横缝与底部边线左右严格对齐。
+    pie_users, pie_names, pie_counts, pie_rates, total_msgs = _compute_pie_slices(recs, user[:topk1], name[:topk1])
+    userwords, stopwords = _snapshot_word_filters()
+
+    avatar_task = asyncio.create_task(_fetch_pie_avatars(gid, pie_users))
     row1_pie_h = 388
     row1_card_h = 32 + 26 + 8 + row1_pie_h
-    row2_extra_h = (12 + 1 + 12 + len(rank_rows) * 24 + max(0, len(rank_rows) - 1) * 8) if rank_rows else 0
-    row2_card_h = 32 + 26 + 12 + 280 + row2_extra_h
     row1_plot_h = row1_card_h - 32 - 26 - 10
-    row2_plot_h = row2_card_h - 32 - 26 - 10
 
-    plot_image = _render_transparent_plot(
-        lambda ax: draw_plot(gid, date_str, ax, recs, interval, user[:topk2], name[:topk2]),
-        figsize=(8.0, row1_plot_h / 100.0),
-    )
-    date_count_image = _render_transparent_plot(
-        lambda ax: draw_long_sta_date_count_plot(gid, date_str, ax, user[:topk2], name[:topk2], recs),
-        figsize=(8.0, row2_plot_h / 100.0),
-    )
-    pie_users, pie_names, pie_counts, pie_rates, total_msgs = _compute_pie_slices(recs, user[:topk1], name[:topk1])
-    ring_img, mid_angles = _render_donut_ring(pie_users, pie_rates, 140, 58)
-    avatars = await _fetch_pie_avatars(gid, pie_users)
+    def build_cpu_assets():
+        wc_image, rows = _build_wordcloud_data(recs, user, name, userwords=userwords, stopwords=stopwords)
+        # 按两行 2×2 等高卡片排布，确保中间横缝与底部边线左右严格对齐。
+        row2_extra_h = (12 + 1 + 12 + len(rows) * 24 + max(0, len(rows) - 1) * 8) if rows else 0
+        r2_card_h = 32 + 26 + 12 + 280 + row2_extra_h
+        r2_plot_h = r2_card_h - 32 - 26 - 10
+        try:
+            plot_img = _render_transparent_plot(
+                lambda ax: draw_plot(gid, date_str, ax, recs, interval, user[:topk2], name[:topk2]),
+                figsize=(8.0, row1_plot_h / 100.0),
+            )
+        except Exception:
+            wc_image.close()
+            raise
+        try:
+            date_img = _render_transparent_plot(
+                lambda ax: draw_long_sta_date_count_plot(gid, date_str, ax, user[:topk2], name[:topk2], recs),
+                figsize=(8.0, r2_plot_h / 100.0),
+            )
+        except Exception:
+            wc_image.close()
+            plot_img.close()
+            raise
+        try:
+            donut_img, angles = _render_donut_ring(pie_users, pie_rates, 140, 58)
+        except Exception:
+            wc_image.close()
+            plot_img.close()
+            date_img.close()
+            raise
+        return wc_image, rows, r2_card_h, r2_plot_h, plot_img, date_img, donut_img, angles
 
-    glass_outer = RoundRectBg(STA_GLASS_OUTER, STA_GLASS_RADIUS, blurglass=True)
-    glass_card = RoundRectBg(STA_GLASS_CARD, STA_GLASS_RADIUS, blurglass=True)
-    chip_bg = RoundRectBg(STA_CHIP_BG, 8)
-
+    wc_img = plot_image = date_count_image = ring_img = None
+    avatars: dict[int, Optional[Image.Image]] = {}
     try:
+        (wc_img, rank_rows, row2_card_h, row2_plot_h, plot_image, date_count_image, ring_img, mid_angles), avatars = await asyncio.gather(
+            asyncio.to_thread(build_cpu_assets),
+            avatar_task,
+        )
+
+        glass_outer = RoundRectBg(STA_GLASS_OUTER, STA_GLASS_RADIUS, blurglass=True)
+        glass_card = RoundRectBg(STA_GLASS_CARD, STA_GLASS_RADIUS, blurglass=True)
+        chip_bg = RoundRectBg(STA_CHIP_BG, 8)
+
         with Canvas(bg=get_daylight_bg(STA_BG_PRESET, dt=dt)).set_padding(STA_BG_PADDING) as canvas:
             with VSplit().set_w(outer_w).set_padding(16).set_sep(14).set_item_align("l").set_bg(glass_outer):
                 # 顶部通栏毛玻璃面板
@@ -662,10 +761,13 @@ async def draw_sta_sum(gid, recs, interval, topk1, topk2, user, name, date_str,
         logger.info("长周期群聊统计图绘制完成")
         return await canvas.get_img()
     finally:
-        plot_image.close()
-        date_count_image.close()
-        wc_img.close()
-        ring_img.close()
+        if not avatar_task.done():
+            avatar_task.cancel()
+        elif not avatar_task.cancelled() and avatar_task.exception() is None and not avatars:
+            avatars = avatar_task.result()
+        for img in (plot_image, date_count_image, wc_img, ring_img):
+            if img is not None:
+                img.close()
         for av in avatars.values():
             if av is not None:
                 av.close()
@@ -676,7 +778,9 @@ async def draw_sta_sum(gid, recs, interval, topk1, topk2, user, name, date_str,
 def draw_date_count_plot(dates, counts, path, user_counts=None):
     """绘制群总消息量按日柱状图并保存至指定路径。"""
     logger.info(f"开始绘制群总聊天数趋势图到{path}")
-    fig, ax = plt.subplots(figsize=(8.0, 4.0), dpi=160)
+    fig = Figure(figsize=(8.0, 4.0), dpi=160)
+    FigureCanvasAgg(fig)
+    ax = fig.add_subplot(111)
     try:
         fig.patch.set_facecolor("#F8FAFC")
         ax.set_facecolor("#F8FAFC")
@@ -693,7 +797,7 @@ def draw_date_count_plot(dates, counts, path, user_counts=None):
         fig.tight_layout(pad=0.8)
         fig.savefig(path)
     finally:
-        plt.close(fig)
+        fig.clear()
     logger.info("趋势图绘制完成")
 
 
@@ -704,7 +808,9 @@ def draw_word_count_plot(dates, topk_user, topk_name, user_counts, user_date_cou
     other_users = [user for user in user_counts.keys() if user not in topk_user]
     mpl_colors = [(r / 255, g / 255, b / 255) for r, g, b, _ in STA_PIE_PALETTE]
 
-    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(8.0, 8.2), dpi=160)
+    fig = Figure(figsize=(8.0, 8.2), dpi=160)
+    FigureCanvasAgg(fig)
+    ax1, ax2 = fig.subplots(2, 1)
     try:
         fig.patch.set_facecolor("#F8FAFC")
         ax1.set_facecolor("#F8FAFC")
@@ -773,5 +879,5 @@ def draw_word_count_plot(dates, topk_user, topk_name, user_counts, user_date_cou
         fig.tight_layout(pad=1.0)
         fig.savefig(path)
     finally:
-        plt.close(fig)
+        fig.clear()
     logger.info("词汇统计图绘制完成")

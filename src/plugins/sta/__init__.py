@@ -1,6 +1,10 @@
 from ..utils import *
 from .draw import draw_sta, reset_jieba, draw_date_count_plot, draw_word_count_plot, draw_sta_sum
-from ..record.sql import query_msg_by_range, query_msg_count
+from ..record.sql import (
+    query_msg_by_range,
+    query_msg_by_range_filtered,
+    query_msg_daily_counts,
+)
 
 
 config = Config("sta")
@@ -31,21 +35,19 @@ async def get_day_statistic(group_id, date=None):
                      datetime.strptime(end_time, "%Y-%m-%d %H:%M:%S"))
     logger.info(f'获取{date}的统计图: 共获取到{len(recs)}条消息')
     if len(recs) == 0: return f"{date} 的消息记录为空"
-    # 统计发言数
+    # 统计发言数并保留每人最近一次发言记录的历史昵称作为退群兜底。
     user_count = Counter()
-    for rec in recs: user_count.inc(rec['user_id'])
+    fallback_names: dict[int, str] = {}
+    for rec in recs:
+        uid = rec['user_id']
+        user_count.inc(uid)
+        if rec.get('nickname'):
+            fallback_names[int(uid)] = rec['nickname']
     sorted_user_count = sorted(user_count.items(), key=lambda x: x[1], reverse=True)
-    # 计算出需要的topk
-    need_k = len(sorted_user_count)
-    topk_user = [user for user, _ in sorted_user_count[:need_k]]
-    # 获取topk的名字
-    topk_name = []
-    for user in topk_user:
-        try:
-            name = truncate(await get_group_member_name(group_id, user), NAME_LEN_LIMIT_CFG.get())
-            topk_name.append(name)
-        except:
-            topk_name.append(str(user))
+    topk_user = [user for user, _ in sorted_user_count]
+    name_map = await get_group_member_names(group_id, topk_user, fallback_names=fallback_names)
+    name_limit = NAME_LEN_LIMIT_CFG.get()
+    topk_name = [truncate(name_map.get(int(user), str(user)), name_limit) for user in topk_user]
     # 发送图片
     return await get_image_cq(
         await draw_sta(group_id, recs, PLOT_INTERVAL_CFG.get(), PLOT_TOPK1_CFG.get(), PLOT_TOPK2_CFG.get(), topk_user, topk_name, date),
@@ -62,21 +64,19 @@ async def get_long_statistic(group_id, start_date: datetime, end_date: datetime)
 
     if len(recs) == 0: return f"从{start_date}到{end_date}的消息记录为空"
 
-    # 统计发言数
+    # 统计发言数并保留历史昵称作为已退群成员兜底。
     user_count = Counter()
-    for rec in recs: user_count.inc(rec['user_id'])
+    fallback_names: dict[int, str] = {}
+    for rec in recs:
+        uid = rec['user_id']
+        user_count.inc(uid)
+        if rec.get('nickname'):
+            fallback_names[int(uid)] = rec['nickname']
     sorted_user_count = sorted(user_count.items(), key=lambda x: x[1], reverse=True)
-    # 计算出需要的topk
-    need_k = len(sorted_user_count)
-    topk_user = [user for user, _ in sorted_user_count[:need_k]]
-    # 获取topk的名字
-    topk_name = []
-    for user in topk_user:
-        try:
-            name = truncate(await get_group_member_name(group_id, user), NAME_LEN_LIMIT_CFG.get())
-            topk_name.append(name)
-        except:
-            topk_name.append(str(user))
+    topk_user = [user for user, _ in sorted_user_count]
+    name_map = await get_group_member_names(group_id, topk_user, fallback_names=fallback_names)
+    name_limit = NAME_LEN_LIMIT_CFG.get()
+    topk_name = [truncate(name_map.get(int(user), str(user)), name_limit) for user in topk_user]
     # 画图
     date = f"{start_date.strftime('%Y-%m-%d')}~{end_date.strftime('%Y-%m-%d')}"
     return await get_image_cq(
@@ -85,59 +85,68 @@ async def get_long_statistic(group_id, start_date: datetime, end_date: datetime)
 
 # 获取总消息量关于时间的统计图数据
 async def get_date_count_statistic(group_id, days, user_id=None):
-    t = datetime.now()
-    dates, counts = [], []
-    user_counts = None if user_id is None else []
-    for i in range(days):
-        date = (t - timedelta(days=i)).strftime("%Y-%m-%d")
-        start_time = datetime.strptime(date, "%Y-%m-%d").strftime("%Y-%m-%d 00:00:00")
-        end_time   = datetime.strptime(date, "%Y-%m-%d").strftime("%Y-%m-%d 23:59:59")
-        cnt = await query_msg_count(group_id, 
-                         datetime.strptime(start_time, "%Y-%m-%d %H:%M:%S"), 
-                         datetime.strptime(end_time, "%Y-%m-%d %H:%M:%S"))
-        if user_id is not None:
-            user_cnt = await query_msg_count(group_id,
-                                datetime.strptime(start_time, "%Y-%m-%d %H:%M:%S"), 
-                                datetime.strptime(end_time, "%Y-%m-%d %H:%M:%S"),
-                                user_id)
-            user_counts.append(user_cnt)
-        dates.append(datetime.strptime(start_time, "%Y-%m-%d %H:%M:%S"))
-        counts.append(cnt)
+    days = max(1, int(days))
+    today = datetime.now().date()
+    day_list = [today - timedelta(days=offset) for offset in range(days - 1, -1, -1)]
+    start_dt = datetime.combine(day_list[0], datetime.min.time())
+    end_dt = datetime.combine(day_list[-1], datetime.max.time().replace(microsecond=0))
+
+    daily_map = await query_msg_daily_counts(
+        group_id,
+        start_dt,
+        end_dt,
+        user_id=int(user_id) if user_id is not None else None,
+    )
+    dates = [datetime.combine(day, datetime.min.time()) for day in day_list]
+    counts: list[int] = []
+    user_counts: list[int] | None = None if user_id is None else []
+    for day in day_list:
+        total_cnt, member_cnt = daily_map.get(day.strftime("%Y-%m-%d"), (0, 0))
+        counts.append(total_cnt)
+        if user_counts is not None:
+            user_counts.append(member_cnt)
+
     with TempFilePath(".png") as save_path:
-        draw_date_count_plot(dates, counts, save_path, user_counts)
+        await asyncio.to_thread(draw_date_count_plot, dates, counts, save_path, user_counts)
         return await get_image_cq(save_path)
 
 # 获取某个词的统计图
 async def get_word_statistic(group_id, days, word):
-    words = word.split('，') if '，' in word else word.split(',')
-    t = datetime.now()
-    dates = []
+    days = max(1, int(days))
+    words = [w for w in (word.split('，') if '，' in word else word.split(',')) if w]
+    assert_and_reply(words, "请输入有效的查询词")
+
+    today = datetime.now().date()
+    day_list = [today - timedelta(days=offset) for offset in range(days - 1, -1, -1)]
+    dates = [datetime.combine(day, datetime.min.time()) for day in day_list]
+    day_to_idx = {day: idx for idx, day in enumerate(day_list)}
+    start_dt = datetime.combine(day_list[0], datetime.min.time())
+    end_dt = datetime.combine(day_list[-1], datetime.max.time().replace(microsecond=0))
+
     user_counts = Counter()
     user_date_counts = [Counter() for _ in range(days)]
-    for i in range(days):
-        date = (t - timedelta(days=i)).strftime("%Y-%m-%d")
-        start_time = datetime.strptime(date, "%Y-%m-%d").strftime("%Y-%m-%d 00:00:00")
-        end_time   = datetime.strptime(date, "%Y-%m-%d").strftime("%Y-%m-%d 23:59:59")
-        msgs = await query_msg_by_range(group_id,
-                         datetime.strptime(start_time, "%Y-%m-%d %H:%M:%S"), 
-                         datetime.strptime(end_time, "%Y-%m-%d %H:%M:%S"))
-        for msg in msgs:
-            text = extract_text(msg['msg'])
-            if any([word in text for word in words]):
-                user_counts.inc(str(msg['user_id']))
-                user_date_counts[i].inc(str(msg['user_id']))
-        dates.append(datetime.strptime(start_time, "%Y-%m-%d %H:%M:%S"))
+    fallback_names: dict[int, str] = {}
+
+    msgs = await query_msg_by_range_filtered(group_id, start_dt, end_dt, words)
+    for msg in msgs:
+        text = extract_text(msg['msg'])
+        if any(w in text for w in words):
+            idx = day_to_idx.get(msg['time'].date())
+            if idx is None:
+                continue
+            uid_str = str(msg['user_id'])
+            user_counts.inc(uid_str)
+            user_date_counts[idx].inc(uid_str)
+            if msg.get('nickname'):
+                fallback_names[int(msg['user_id'])] = msg['nickname']
+
     sorted_user_counts = sorted(user_counts.items(), key=lambda x: x[1], reverse=True)
     topk_user = [str(user) for user, _ in sorted_user_counts[:STA_WORD_TOPK_CFG.get()]]
-    topk_name = []
-    for user in topk_user:
-        try:
-            name = await get_group_member_name(group_id, user)
-            topk_name.append(name)
-        except:
-            topk_name.append(str(user))
+    name_map = await get_group_member_names(group_id, topk_user, fallback_names=fallback_names)
+    topk_name = [name_map.get(int(user), str(user)) for user in topk_user]
+
     with TempFilePath(".png") as save_path:
-        draw_word_count_plot(dates, topk_user, topk_name, user_counts, user_date_counts, word, save_path)
+        await asyncio.to_thread(draw_word_count_plot, dates, topk_user, topk_name, user_counts, user_date_counts, word, save_path)
         return await get_image_cq(save_path)
 
 # ------------------------------------------------ 聊天逻辑 ------------------------------------------------
@@ -148,16 +157,20 @@ sta = CmdHandler(["/sta day",], logger)
 sta.check_cdrate(cd).check_wblist(gbl).check_group()
 @sta.handle()
 async def _(ctx: HandlerContext):
-    try:
-        date = ctx.get_args().strip()
-        if date.count('-') == 2:
-            datetime.strptime(date, "%Y-%m-%d")
-        else:
-            delta_day = int(date)
-            date = (datetime.now() + timedelta(days=delta_day)).strftime("%Y-%m-%d")
-    except:
-        logger.info(f'日期格式错误, 使用当前日期')
+    raw_date = ctx.get_args().strip()
+    if not raw_date:
         date = None
+    else:
+        try:
+            if raw_date.count('-') == 2:
+                datetime.strptime(raw_date, "%Y-%m-%d")
+                date = raw_date
+            else:
+                delta_day = int(raw_date)
+                date = (datetime.now() + timedelta(days=delta_day)).strftime("%Y-%m-%d")
+        except Exception:
+            logger.info('日期格式错误, 使用当前日期')
+            date = None
     res = await get_day_statistic(ctx.group_id, date)
     return await ctx.asend_reply_msg(res)
 
