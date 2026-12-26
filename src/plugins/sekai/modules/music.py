@@ -21,6 +21,7 @@ import rapidfuzz
 import pandas as pd
 import csv
 import io
+import json
 import math
 from PIL import ImageOps
 from urllib.parse import urlsplit
@@ -868,6 +869,8 @@ async def search_music(ctx: SekaiHandlerContext, query: str, options: MusicSearc
 
 _music_constants: dict[tuple[int, str], float] = {}
 _music_constants_mtime: int = None
+_music_constant_update_lock = asyncio.Lock()
+_music_constant_auto_update_last_fail_ts: float = 0.0
 MUSIC_CONSTANT_ALLOWED_DIFFS = {"easy", "normal", "hard", "expert", "master", "append"}
 MUSIC_CONSTANT_DIFF_ORDER = {
     "easy": 0,
@@ -877,6 +880,10 @@ MUSIC_CONSTANT_DIFF_ORDER = {
     "master": 4,
     "append": 5,
 }
+MUSIC_CONSTANT_FC_PENALTY = 1.0
+MUSIC_CONSTANT_AUTO_UPDATE_CHECK_INTERVAL_SEC = 3600
+MUSIC_CONSTANT_AUTO_UPDATE_DEFAULT_HOURS = 24.0
+MUSIC_CONSTANT_AUTO_UPDATE_RETRY_COOLDOWN_SEC = 3600
 
 def reset_music_constants_cache():
     global _music_constants, _music_constants_mtime
@@ -884,19 +891,20 @@ def reset_music_constants_cache():
     _music_constants_mtime = None
 
 def get_music_constant_source_urls() -> tuple[str, str]:
+    """读取定数主源与可选覆盖源地址，主源缺失时提示配置。"""
     base_url = (config.get('music.constant.base_url', "", raise_exc=False) or "").strip()
     override_url = (config.get('music.constant.override_url', "", raise_exc=False) or "").strip()
-    if not base_url or not override_url:
+    if not base_url:
         raise ReplyException(
             "定数源URL未配置。\n"
-            "请在 config/sekai/sekai.yaml 的 music.constant 下新增并填写以下字段：\n"
-            "- base_url\n"
-            "- override_url\n"
+            "请在 config/sekai/sekai.yaml 的 music.constant 下填写 base_url"
+            "（override_url 为可选覆盖源）。\n"
             "可参考：example_config/sekai/sekai.yaml"
         )
     return base_url, override_url
 
-async def download_music_constant_csv_text(url: str) -> str:
+async def download_music_constant_text(url: str) -> str:
+    """下载定数源原始文本（支持 JSON 接口或 CSV 导出）。"""
     headers = {
         'Accept-Language': 'en',
     }
@@ -905,11 +913,131 @@ async def download_music_constant_csv_text(url: str) -> str:
             detail = ""
             try:
                 detail = (await resp.text()).strip()
-            except:
+            except Exception:
                 detail = ""
             detail = truncate(detail.replace("\n", " "), 200)
             raise Exception(f"{resp.status} {resp.reason} {detail}".strip())
         return await resp.text(encoding='utf-8')
+
+download_music_constant_csv_text = download_music_constant_text
+
+def _parse_music_constant_song_id(raw_sid: Any) -> int:
+    """将原始曲目编号转为整数 ID。"""
+    if isinstance(raw_sid, bool):
+        raise ValueError(raw_sid)
+    if isinstance(raw_sid, int):
+        return raw_sid
+    text = str(raw_sid).strip()
+    if not text:
+        raise ValueError("empty song id")
+    if "." in text:
+        sid_float = float(text)
+        if not sid_float.is_integer():
+            raise ValueError(text)
+        return int(sid_float)
+    return int(text)
+
+def _parse_music_constant_value(raw_const: Any) -> float:
+    """将原始定数值转为有限浮点数。"""
+    if isinstance(raw_const, bool):
+        raise ValueError(raw_const)
+    text = str(raw_const).strip()
+    if not text:
+        raise ValueError("empty constant")
+    constant = float(text)
+    if not math.isfinite(constant):
+        raise ValueError(text)
+    return constant
+
+def _format_upstream_updated_at(raw_ts: Any) -> Optional[str]:
+    """将上游秒级或毫秒级时间戳转为本地时间文本，无法解析时返回 None。"""
+    if raw_ts is None or isinstance(raw_ts, bool):
+        return None
+    try:
+        ts = float(raw_ts)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(ts) or ts <= 0:
+        return None
+    # pjskb30.app 的 updated_at 为毫秒时间戳，大于 1e12 时折算为秒。
+    if ts > 1e12:
+        ts /= 1000.0
+    try:
+        return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+    except (OverflowError, OSError, ValueError):
+        return None
+
+def parse_music_constant_json(content: str, source_name: str) -> tuple[dict[tuple[int, str], float], dict]:
+    """解析 pjskb30.app JSON 定数列表，返回 (定数字典, 统计信息)。"""
+    payload = json.loads(content)
+    upstream_updated_at = None
+    if isinstance(payload, dict):
+        charts = payload.get("charts")
+        upstream_updated_at = _format_upstream_updated_at(payload.get("updated_at"))
+    elif isinstance(payload, list):
+        charts = payload
+    else:
+        raise Exception(f"{source_name} JSON 顶层格式无效")
+
+    if not isinstance(charts, list):
+        raise Exception(f"{source_name} 缺少 charts 列表字段")
+
+    data: dict[tuple[int, str], float] = {}
+    rows_total = 0
+    valid_rows = 0
+    skipped_rows = 0
+    fallback_rows = 0
+
+    for idx, row in enumerate(charts, start=1):
+        rows_total += 1
+        if not isinstance(row, dict):
+            skipped_rows += 1
+            continue
+
+        raw_sid = row.get("song_id")
+        if raw_sid is None:
+            raw_sid = row.get("songId")
+        if raw_sid is None:
+            raw_sid = row.get("musicId")
+        raw_diff = row.get("difficulty")
+        raw_const = row.get("constant")
+
+        if raw_sid is None or raw_diff is None or raw_const is None:
+            skipped_rows += 1
+            continue
+
+        try:
+            sid = _parse_music_constant_song_id(raw_sid)
+        except Exception:
+            skipped_rows += 1
+            logger.warning(f"{source_name} 第{idx}项 song_id 无效，已跳过: {raw_sid}")
+            continue
+
+        try:
+            constant = _parse_music_constant_value(raw_const)
+        except Exception:
+            skipped_rows += 1
+            logger.warning(f"{source_name} 第{idx}项 constant 无效，已跳过: {raw_const}")
+            continue
+
+        diff = str(raw_diff).strip().lower()
+        if diff not in MUSIC_CONSTANT_ALLOWED_DIFFS:
+            logger.warning(f"{source_name} 第{idx}项 difficulty 异常({raw_diff})，按 master 处理")
+            diff = "master"
+            fallback_rows += 1
+
+        data[(sid, diff)] = constant
+        valid_rows += 1
+
+    stats = {
+        "format": "json",
+        "rows_total": rows_total,
+        "valid_rows": valid_rows,
+        "skipped_rows": skipped_rows,
+        "fallback_rows": fallback_rows,
+        "upstream_updated_at": upstream_updated_at,
+    }
+    return data, stats
 
 def parse_music_constant_csv(content: str, source_name: str) -> tuple[dict[tuple[int, str], float], dict]:
     reader = csv.DictReader(io.StringIO(content))
@@ -937,23 +1065,15 @@ def parse_music_constant_csv(content: str, source_name: str) -> tuple[dict[tuple
             continue
 
         try:
-            if "." in raw_sid:
-                sid_float = float(raw_sid)
-                if not sid_float.is_integer():
-                    raise ValueError(raw_sid)
-                sid = int(sid_float)
-            else:
-                sid = int(raw_sid)
-        except:
+            sid = _parse_music_constant_song_id(raw_sid)
+        except Exception:
             skipped_rows += 1
             logger.warning(f"{source_name} 第{row_no}行 Song ID 无效，已跳过: {raw_sid}")
             continue
 
         try:
-            constant = float(raw_const)
-            if not math.isfinite(constant):
-                raise ValueError(raw_const)
-        except:
+            constant = _parse_music_constant_value(raw_const)
+        except Exception:
             skipped_rows += 1
             logger.warning(f"{source_name} 第{row_no}行 Constant 无效，已跳过: {raw_const}")
             continue
@@ -968,11 +1088,26 @@ def parse_music_constant_csv(content: str, source_name: str) -> tuple[dict[tuple
         valid_rows += 1
 
     stats = {
+        "format": "csv",
         "rows_total": rows_total,
         "valid_rows": valid_rows,
         "skipped_rows": skipped_rows,
         "fallback_rows": fallback_rows,
+        "upstream_updated_at": None,
     }
+    return data, stats
+
+def parse_music_constant_content(content: str, source_name: str) -> tuple[dict[tuple[int, str], float], dict]:
+    """根据内容自动按 JSON 或 CSV 解析定数数据，空结果时报错以防误覆盖旧文件。"""
+    stripped = content.lstrip("\ufeff \t\r\n")
+    if not stripped:
+        raise Exception(f"{source_name} 返回内容为空")
+    if stripped[0] in ("{", "["):
+        data, stats = parse_music_constant_json(stripped, source_name)
+    else:
+        data, stats = parse_music_constant_csv(content.lstrip("\ufeff"), source_name)
+    if not data:
+        raise Exception(f"{source_name} 未解析出任何有效定数记录")
     return data, stats
 
 def merge_music_constants(
@@ -987,6 +1122,22 @@ def merge_music_constants(
         merged[key] = value
     return merged, override_count
 
+def _read_existing_music_constants(csv_path: str) -> dict[tuple[int, str], float]:
+    """读取现有本地定数 CSV 用于变更统计，文件缺失或损坏时返回空字典。"""
+    if not csv_path or not os.path.exists(csv_path):
+        return {}
+    existing: dict[tuple[int, str], float] = {}
+    try:
+        with open(csv_path, "r", encoding="utf-8", newline="") as f:
+            for row in csv.DictReader(f):
+                try:
+                    existing[(int(row["id"]), str(row["difficulty"]).strip().lower())] = float(row["constant"])
+                except Exception:
+                    continue
+    except Exception:
+        return {}
+    return existing
+
 def write_music_constants_csv_atomic(csv_path: str, data: dict[tuple[int, str], float]):
     create_parent_folder(csv_path)
     tmp_path = csv_path + ".tmp"
@@ -999,6 +1150,89 @@ def write_music_constants_csv_atomic(csv_path: str, data: dict[tuple[int, str], 
         ):
             writer.writerow([sid, diff, f"{constant:g}"])
     os.replace(tmp_path, csv_path)
+
+async def update_music_constants(csv_path: Optional[str] = None) -> dict:
+    """从配置数据源拉取定数表、原子写入本地 CSV 并热加载缓存。
+
+    通过模块级互斥锁保证手动指令与后台自动更新不会同时写盘。
+    """
+    target_csv_path = (csv_path or config.get('music.constant.csv_path', "", raise_exc=False) or "").strip()
+    assert_and_reply(target_csv_path, "未配置 music.constant.csv_path，无法更新定数表")
+    base_url, override_url = get_music_constant_source_urls()
+
+    async with _music_constant_update_lock:
+        old_data = _read_existing_music_constants(target_csv_path)
+
+        base_text = await download_music_constant_text(base_url)
+        base_data, base_stats = parse_music_constant_content(base_text, "base")
+
+        override_stats = None
+        override_count = 0
+        if override_url:
+            override_text = await download_music_constant_text(override_url)
+            override_data, override_stats = parse_music_constant_content(override_text, "override")
+            merged_data, override_count = merge_music_constants(base_data, override_data)
+        else:
+            merged_data = base_data
+
+        added_count = len(set(merged_data) - set(old_data))
+        removed_count = len(set(old_data) - set(merged_data))
+        changed_count = sum(
+            1 for k in (set(merged_data) & set(old_data))
+            if abs(merged_data[k] - old_data[k]) > 1e-6
+        )
+
+        write_music_constants_csv_atomic(target_csv_path, merged_data)
+
+        reset_music_constants_cache()
+        loaded_count = None
+        load_err = None
+        try:
+            loaded_count = len(get_music_constants())
+        except Exception as e:
+            load_err = get_exc_desc(e)
+
+        return {
+            "base_stats": base_stats,
+            "override_stats": override_stats,
+            "override_count": override_count,
+            "final_count": len(merged_data),
+            "added_count": added_count,
+            "changed_count": changed_count,
+            "removed_count": removed_count,
+            "loaded_count": loaded_count,
+            "load_err": load_err,
+            "upstream_updated_at": base_stats.get("upstream_updated_at"),
+        }
+
+def _should_auto_update_music_constants() -> bool:
+    """判断后台定时任务当前是否应触发定数表更新。"""
+    if not config.get('music.constant.enabled', False, raise_exc=False):
+        return False
+    if not config.get('music.constant.auto_update_enabled', False, raise_exc=False):
+        return False
+    csv_path = (config.get('music.constant.csv_path', "", raise_exc=False) or "").strip()
+    base_url = (config.get('music.constant.base_url', "", raise_exc=False) or "").strip()
+    if not csv_path or not base_url:
+        return False
+    try:
+        interval_hours = float(
+            config.get('music.constant.auto_update_interval_hours', MUSIC_CONSTANT_AUTO_UPDATE_DEFAULT_HOURS, raise_exc=False)
+            or 0
+        )
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(interval_hours) or interval_hours <= 0:
+        return False
+    now_ts = time.time()
+    if _music_constant_auto_update_last_fail_ts and (now_ts - _music_constant_auto_update_last_fail_ts) < MUSIC_CONSTANT_AUTO_UPDATE_RETRY_COOLDOWN_SEC:
+        return False
+    if not os.path.exists(csv_path):
+        return True
+    try:
+        return (now_ts - os.path.getmtime(csv_path)) >= interval_hours * 3600
+    except OSError:
+        return True
 
 # 获取定数表
 def get_music_constants() -> dict[tuple[int, str], float]:
@@ -2507,19 +2741,22 @@ async def compose_best30_image(ctx: SekaiHandlerContext, qid: int) -> Image.Imag
                 if all_prefect: result_type = "ap"
             rating = None
             fallback_constant = level.sort_value
+            base_constant = constants.get((mid, diff), fallback_constant)
             if result_type == 'ap':
-                rating = constants.get((mid, diff), fallback_constant)
+                rating = base_constant
             elif result_type == 'fc':
-                rating = constants.get((mid, diff), fallback_constant) - (1 if level.base >= 33 else 1.5)
+                # 对齐 pjskb30.app 上游规则：全难度 FC 统一扣 1 分。
+                rating = base_constant - MUSIC_CONSTANT_FC_PENALTY
             constant_text = str(constants.get((mid, diff), f"{level.base}.?"))
             if rating is not None:
                 constant_results.append({
                     'mid': mid, 'diff': diff, 'level': level,
-                    'title': music['title'], 'rating': rating,
+                    'title': music['title'], 'constant': base_constant, 'rating': rating,
                     'result_type': result_type, 'constant_text': constant_text,
                 })
 
-        constant_results.sort(key=lambda x: x['rating'], reverse=True)
+        # 同单曲 Rating 时按基础定数降序排，与 pjskb30.app 排序口径一致。
+        constant_results.sort(key=lambda x: (x['rating'], x['constant']), reverse=True)
         constant_results = constant_results[:30]
         user_rating = sum([cr['rating'] for cr in constant_results]) / 30
 
@@ -2888,7 +3125,7 @@ async def _(ctx: HandlerContext):
     await sync_music_alias()
     await ctx.asend_reply_msg("同步完成")
 
-# 手动更新定数表（无定时任务）
+# 手动更新定数表
 pjsk_update_music_constant = SekaiCmdHandler([
     "/定数更新",
     "/pjsk 定数更新",
@@ -2902,40 +3139,43 @@ async def _(ctx: SekaiHandlerContext):
 
     csv_path = config.get('music.constant.csv_path')
     assert_and_reply(csv_path, "未配置 music.constant.csv_path，无法更新定数表")
-    base_url, override_url = get_music_constant_source_urls()
+    get_music_constant_source_urls()
 
     await ctx.asend_reply_msg("开始更新定数表，请稍候...")
 
     try:
-        base_text = await download_music_constant_csv_text(base_url)
-        override_text = await download_music_constant_csv_text(override_url)
+        global _music_constant_auto_update_last_fail_ts
+        res = await update_music_constants(csv_path)
+        _music_constant_auto_update_last_fail_ts = 0.0
 
-        base_data, base_stats = parse_music_constant_csv(base_text, "base")
-        override_data, override_stats = parse_music_constant_csv(override_text, "override")
-        merged_data, override_count = merge_music_constants(base_data, override_data)
+        base_stats = res["base_stats"]
+        override_stats = res["override_stats"]
+        lines = ["定数更新完成"]
+        if override_stats is not None:
+            lines.append(
+                f"base({base_stats['format']}): 总数 {base_stats['rows_total']} | 有效 {base_stats['valid_rows']} | 跳过 {base_stats['skipped_rows']} | fallback-master {base_stats['fallback_rows']}"
+            )
+            lines.append(
+                f"override({override_stats['format']}): 总数 {override_stats['rows_total']} | 有效 {override_stats['valid_rows']} | 跳过 {override_stats['skipped_rows']} | fallback-master {override_stats['fallback_rows']}"
+            )
+            lines.append(
+                f"合并结果: 最终记录 {res['final_count']} | 覆盖 {res['override_count']} | 新增 {res['added_count']} | 调整 {res['changed_count']} | 移除 {res['removed_count']}"
+            )
+        else:
+            lines.append(
+                f"数据源({base_stats['format']}): 总数 {base_stats['rows_total']} | 有效 {base_stats['valid_rows']} | 跳过 {base_stats['skipped_rows']} | fallback-master {base_stats['fallback_rows']}"
+            )
+            lines.append(
+                f"更新结果: 最终记录 {res['final_count']} | 新增 {res['added_count']} | 调整 {res['changed_count']} | 移除 {res['removed_count']}"
+            )
+        if res.get("upstream_updated_at"):
+            lines.append(f"上游更新时间: {res['upstream_updated_at']}")
+        if res["loaded_count"] is not None:
+            lines.append(f"已热加载 {res['loaded_count']} 条定数记录")
+        elif res["load_err"]:
+            lines.append(f"文件已更新，但热加载失败: {res['load_err']}")
 
-        write_music_constants_csv_atomic(csv_path, merged_data)
-
-        reset_music_constants_cache()
-        loaded_count = None
-        load_err = None
-        try:
-            loaded_count = len(get_music_constants())
-        except Exception as e:
-            load_err = get_exc_desc(e)
-
-        msg = (
-            "定数更新完成\n"
-            f"base: 行数 {base_stats['rows_total']} | 有效 {base_stats['valid_rows']} | 跳过 {base_stats['skipped_rows']} | fallback-master {base_stats['fallback_rows']}\n"
-            f"override: 行数 {override_stats['rows_total']} | 有效 {override_stats['valid_rows']} | 跳过 {override_stats['skipped_rows']} | fallback-master {override_stats['fallback_rows']}\n"
-            f"合并结果: 最终记录 {len(merged_data)} | 覆盖 {override_count}"
-        )
-        if loaded_count is not None:
-            msg += f"\n已热加载 {loaded_count} 条定数记录"
-        elif load_err:
-            msg += f"\n文件已更新，但热加载失败: {load_err}"
-
-        return await ctx.asend_reply_msg(msg)
+        return await ctx.asend_reply_msg("\n".join(lines))
 
     except Exception as e:
         logger.print_exc("更新定数表失败")
@@ -3227,3 +3467,22 @@ for hour, minute, second in SyncMusicAliasConfig.get().sync_times:
     async def cron_statistic():
         logger.info("触发歌曲别名自动同步")
         await sync_music_alias()
+
+
+# 定时自动更新歌曲定数表
+@repeat_with_interval(MUSIC_CONSTANT_AUTO_UPDATE_CHECK_INTERVAL_SEC, '歌曲定数自动更新', logger)
+async def auto_update_music_constants_task():
+    global _music_constant_auto_update_last_fail_ts
+    if not _should_auto_update_music_constants():
+        return
+    try:
+        res = await update_music_constants()
+        _music_constant_auto_update_last_fail_ts = 0.0
+        upstream_note = f" 上游时间={res['upstream_updated_at']}" if res.get("upstream_updated_at") else ""
+        logger.info(
+            f"自动更新歌曲定数表完成: 共 {res['final_count']} 条 "
+            f"(新增 {res['added_count']}, 调整 {res['changed_count']}, 移除 {res['removed_count']}){upstream_note}"
+        )
+    except Exception:
+        _music_constant_auto_update_last_fail_ts = time.time()
+        logger.print_exc("自动更新歌曲定数表失败，已保留旧定数文件")

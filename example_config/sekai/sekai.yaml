@@ -300,8 +300,10 @@ music:
   constant:
     enabled: true # 禁用后使用相关功能会直接提示不可用
     csv_path: ""  # 歌曲定数csv路径，需包含 id,difficulty,constant 三列
-    # 新增字段：请自行填写定数源URL，否则 /定数更新 会提示未配置
+    # 定数源 URL：base_url 支持 pjskb30.app JSON 接口或 CSV 导出；override_url 可选，留空时走单源更新
     base_url: ""
     override_url: ""
+    auto_update_enabled: false # 是否开启后台定时自动更新定数表
+    auto_update_interval_hours: 24 # 自动更新间隔（小时）
     info_text: |
       该bot的定数表未配置

@@ -32,7 +32,7 @@ Project Sekai（世界计划）游戏多区服服务
 - 烤森地图俯视图: **[MiddleRed](https://github.com/MiddleRed)**
 - 烤森家具好友码: **[8823](https://github.com/kotori8823)**
 - 部分代码参考: **[Unibot](https://github.com/watagashi-uni/Unibot)** & **[Moe-sekai/lunabot](https://github.com/moe-sekai/lunabot)**
-- 歌曲定数表: **[auburnsummer](https://github.com/auburnsummer/pjskb30)**
+- 歌曲定数表: **[pjskb30.app](https://pjskb30.app/)** (Sbotga)
 - 无文本表情底图: **[TheOriginalAyaka](https://github.com/TheOriginalAyaka/sekai-stickers)**
 
 ---
@@ -818,7 +818,7 @@ Live类型: `单人` `多人` `auto`
 
 ### 手动更新歌曲定数表
 🔒 `/定数更新` `/pjsk 定数更新` `/update music constant`
-> 从配置的数据源重新下载、合并并加载歌曲定数表，仅限 SUPERUSER
+> 从配置的数据源重新拉取并加载歌曲定数表（同时支持后台按间隔自动更新），仅限 SUPERUSER
 
 - `/定数更新`
 
