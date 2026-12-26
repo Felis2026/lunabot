@@ -7,6 +7,7 @@ from .entertainment import *
 from .event import *
 from .gacha import *
 from .honor import *
+from .honor_wall import *
 from .misc import *
 from .music import *
 from .mysekai import *

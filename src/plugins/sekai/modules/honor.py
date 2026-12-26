@@ -50,9 +50,17 @@ async def _load_bond_chara_sd_image(ctx: SekaiHandlerContext, cuid: int) -> Imag
             continue
     return await ctx.rip.img(asset_path)
 
-# 合成完整头衔图片
-async def compose_full_honor_image(ctx: SekaiHandlerContext, profile_honor: Dict, is_main: bool, profile=None):
-    logger.info(f"合成头衔 profile_honor={profile_honor}, is_main={is_main}")
+async def compose_full_honor_image(
+    ctx: SekaiHandlerContext,
+    profile_honor: Dict,
+    is_main: bool,
+    profile=None,
+    *,
+    quiet: bool = False,
+):
+    """合成单枚完整称号图片（支持普通、活动排名、World Link、应援及羁绊称号）。"""
+    if not quiet:
+        logger.info(f"合成头衔 profile_honor={profile_honor}, is_main={is_main}")
     if profile_honor is None:
         ms = 'm' if is_main else 's'
         img = ctx.static_imgs.get(f'honor/empty_honor_{ms}.png')
@@ -72,10 +80,15 @@ async def compose_full_honor_image(ctx: SekaiHandlerContext, profile_honor: Dict
         try:
             assert frame_name
             start_rare = 2
-            if frame_name.startswith('event'):  # wl牌子从3阶开始有特殊框
+            # WL、国服巡游应援祭与日服新版活动特殊框从花牌（3 阶）起提供，避免羽牌重复触发 404。
+            if frame_name.startswith(('event', 'honor_bg_supportv2', 'honor_frame_event')):
                 start_rare = 3
             assert r >= start_rare
-            frame = await ctx.rip.img(f'honor_frame/{frame_name}/frame_degree_{ms[0]}_{r}.png')
+            frame = await ctx.rip.img(
+                f'honor_frame/{frame_name}/frame_degree_{ms[0]}_{r}.png',
+                allow_error=False,
+                cache_missing_secs=300,
+            )
         except:
             frame = ctx.static_imgs.get(f'honor/frame_degree_{ms[0]}_{r}.png')
         img.paste(frame, (8, 0) if rarity == 'low' else (0, 0), frame)
@@ -140,11 +153,25 @@ async def compose_full_honor_image(ctx: SekaiHandlerContext, profile_honor: Dict
         
         if gtype == 'rank_match':
             img = (await ctx.rip.img(f"rank_live/honor/{bg_asset_name or asset_name}_rip/degree_{ms}.png")).copy()
-            rank_img = await ctx.rip.img(f"rank_live/honor/{asset_name}_rip/{ms}.png", allow_error=True, default=None, timeout=3)
+            rank_img = await ctx.rip.img(
+                f"rank_live/honor/{asset_name}_rip/{ms}.png",
+                allow_error=True,
+                default=None,
+                timeout=3,
+                cache_missing_secs=300,
+            )
         else:
             img = (await ctx.rip.img(f"honor/{bg_asset_name or asset_name}_rip/degree_{ms}.png")).copy()
-            if gtype == 'event':
-                rank_img = await ctx.rip.img(f"honor/{asset_name}_rip/rank_{ms}.png", allow_error=True, default=None, timeout=3)
+            # 仅存在独立底图资源的活动排名与国服回响活动称号需要叠加排名图层，
+            # 避免单图生日纪念、Connect Live 等非排名 event 称号白查不存在的 rank 图层。
+            if gtype in ('event', 'sekai_echo') and bg_asset_name:
+                rank_img = await ctx.rip.img(
+                    f"honor/{asset_name}_rip/rank_{ms}.png",
+                    allow_error=True,
+                    default=None,
+                    timeout=3,
+                    cache_missing_secs=300,
+                )
             else:
                 rank_img = None
 
@@ -152,8 +179,8 @@ async def compose_full_honor_image(ctx: SekaiHandlerContext, profile_honor: Dict
         if rank_img:
             if gtype == 'rank_match':   # 排位
                 img.paste(rank_img, (190, 0) if is_main else (17, 42), rank_img)
-            elif "event" in asset_name and 'top' in asset_name: # wl角色牌
-                img.paste(rank_img, (0, 0) if is_main else (0, 0), rank_img)
+            elif rank_img.size == img.size or ("event" in asset_name and 'top' in asset_name):  # WL 或满幅排名图层
+                img.paste(rank_img, (0, 0), rank_img)
             else:   # 普通活动
                 img.paste(rank_img, (190, 0) if is_main else (34, 42), rank_img)
 
