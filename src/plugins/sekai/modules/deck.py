@@ -2583,11 +2583,86 @@ def get_support_card_image_key(card) -> tuple:
     return (card.card_id, card.default_image, card.level, card.master_rank, card.after_training)
 
 
-def draw_wl_support_deck(deck, thumbnails: dict, limits: dict, front_start: int, colorize_bonus: bool = True):
-    """绘制当前结果的后排，右侧空位显示当前加成与全卡上限。"""
+def draw_wl_support_deck(
+    deck,
+    thumbnails: dict,
+    limits: dict,
+    front_start: int,
+    colorize_bonus: bool = True,
+    table_width: Optional[int] = None,
+    wide: Optional[bool] = None,
+):
+    """绘制当前结果的后排。
+
+    25 张及以下保持既有左缩进与右侧汇总布局；超过 25 张（如 30 格）改为通栏
+    2×15（5+5+5 分段）与顶部通栏进度条，避免撑宽画布或挤压字号。
+    """
     cards = list(getattr(deck, 'support_deck_cards', []))
     if not cards:
         return
+
+    def draw_card_cell(card, width: int):
+        """绘制单张后排缩略图、技能等级与加成百分比。"""
+        with VSplit().set_content_align('c').set_item_align('c').set_sep(1).set_w(width):
+            ImageBox(thumbnails[get_support_card_image_key(card)], size=(52, 52))
+            make_deck_skill_label(card.skill_level, deck_completed_color(
+                card.skill_level, limits.get('max_skills', {}).get(str(card.card_id)))) \
+                .set_bg(RoundRectBg((255, 255, 255, 150), 2))
+            TextBox(f"{card.bonus:g}%", TextStyle(font=DEFAULT_BOLD_FONT, size=13, color=deck_completed_color(
+                card.bonus, limits.get('card_maxima', {}).get(str(card.card_id)) if colorize_bonus else None)))
+
+    use_wide = len(cards) > 25 if wide is None else wide
+    if use_wide:
+        # 常规 5 列表宽约 940px；多曲对比 6 列表宽超过 1030px 时同步放宽单格与分段间距。
+        if table_width is not None and table_width >= 1030:
+            cell_width, cell_gap, chunk_gap = 60, 6, 22
+        else:
+            cell_width, cell_gap, chunk_gap = 56, 4, 16
+        columns, chunk_size = 15, 5
+        grid_width = 3 * (chunk_size * cell_width + (chunk_size - 1) * cell_gap) + 2 * chunk_gap
+
+        current = deck.support_deck_bonus_rate
+        upper = limits.get('upper')
+        bonus_color = deck_completed_color(current, upper if colorize_bonus else None, normal=(50, 50, 50))
+
+        def make_bar_text(text: str, font, size: int, color, w: Optional[int] = None, align: str = 'l'):
+            tb = TextBox(text, TextStyle(font=font, size=size, color=color), optical_center=True) \
+                .set_h(20).set_padding(0).set_content_align(align)
+            if w is not None:
+                tb.set_w(w)
+            return tb
+
+        with VSplit().set_w(grid_width).set_content_align('lt').set_item_align('lt').set_sep(6).set_padding(0):
+            with HSplit().set_w(grid_width).set_content_align('l').set_item_align('c').set_sep(10).set_padding(0):
+                label_width = 220
+                with HSplit().set_w(label_width).set_content_align('l').set_item_align('c').set_sep(6).set_padding(0):
+                    make_bar_text('支援加成', DEFAULT_BOLD_FONT, 12, (55, 55, 55))
+                    make_bar_text(f'{current:g}%', DEFAULT_BOLD_FONT, 17, bonus_color)
+                    if upper is not None:
+                        make_bar_text(f'/ {upper:g}%', DEFAULT_FONT, 12, (75, 75, 75))
+                if upper is not None and upper > 0:
+                    pct_width = 46
+                    bar_width = grid_width - label_width - pct_width - 20
+                    ratio = min(1.0, max(0.0, current / upper))
+                    fill_width = max(2, round(bar_width * ratio)) if ratio else 0
+                    fill = (50, 150, 50, 220) if colorize_bonus and current >= upper - 0.0001 else (80, 120, 165, 210)
+                    with Frame().set_size((bar_width, 4)).set_padding(0).set_content_align('l'):
+                        Spacer(w=bar_width, h=4).set_bg(RoundRectBg((255, 255, 255, 130), 2))
+                        if fill_width:
+                            Spacer(w=fill_width, h=4).set_bg(RoundRectBg(fill, 2))
+                    make_bar_text(f'{round(ratio * 100)}%', DEFAULT_BOLD_FONT, 12, (75, 75, 75), w=pct_width, align='r')
+
+            with VSplit().set_content_align('lt').set_item_align('lt').set_sep(5).set_padding(0):
+                for row_start in range(0, len(cards), columns):
+                    row_cards = cards[row_start:row_start + columns]
+                    with HSplit().set_content_align('l').set_item_align('t').set_sep(chunk_gap).set_padding(0):
+                        for chunk_start in range(0, len(row_cards), chunk_size):
+                            chunk = row_cards[chunk_start:chunk_start + chunk_size]
+                            with HSplit().set_content_align('l').set_item_align('t').set_sep(cell_gap).set_padding(0):
+                                for card in chunk:
+                                    draw_card_cell(card, cell_width)
+        return
+
     columns = (len(cards) + 1) // 2 if len(cards) > 12 else len(cards)
     compact = len(cards) > 20
     cell_width, cell_gap = (56, 4) if compact else (60, 6)
@@ -2651,13 +2726,7 @@ def draw_wl_support_deck(deck, thumbnails: dict, limits: dict, front_start: int,
             for start in range(0, len(cards), columns):
                 with HSplit().set_content_align('l').set_item_align('t').set_sep(cell_gap).set_padding(0):
                     for card in cards[start:start + columns]:
-                        with VSplit().set_content_align('c').set_item_align('c').set_sep(1).set_w(cell_width):
-                            ImageBox(thumbnails[get_support_card_image_key(card)], size=(52, 52))
-                            make_deck_skill_label(card.skill_level, deck_completed_color(
-                                card.skill_level, limits.get('max_skills', {}).get(str(card.card_id)))) \
-                                .set_bg(RoundRectBg((255, 255, 255, 150), 2))
-                            TextBox(f"{card.bonus:g}%", TextStyle(font=DEFAULT_BOLD_FONT, size=13, color=deck_completed_color(
-                                card.bonus, limits.get('card_maxima', {}).get(str(card.card_id)) if colorize_bonus else None)))
+                        draw_card_cell(card, cell_width)
                     if compact and start > 0:
                         draw_summary()
         if not compact:
@@ -4045,11 +4114,18 @@ async def compose_deck_recommend_image(
                     align_deck_result_columns((current_table, recommended_table), (112, 456, 112, 128))
                 elif is_wl and any(getattr(deck, 'support_deck_cards', []) for deck in result_decks):
                     # ================================ WL前后排结果 ================================ #
-                    # 每套前排紧接自身后排；整页共用表头和列宽，后排卡图左缘对齐前排。
-                    with VSplit().set_content_align('lt').set_item_align('lt').set_sep(8).set_padding(16).set_bg(roundrect_bg()):
+                    # 25 张及以下保持既有左缩进紧凑排布；超过 25 张采用通栏后排，靠套内收紧与套间留白区分各队。
+                    use_wide_support = any(
+                        len(getattr(deck, 'support_deck_cards', [])) > 25
+                        for deck in result_decks
+                    )
+                    outer_align = 'c' if use_wide_support else 'lt'
+                    outer_sep = 34 if use_wide_support else 8
+                    row_sep = 2 if use_wide_support else 6
+                    with VSplit().set_content_align(outer_align).set_item_align(outer_align).set_sep(outer_sep).set_padding(16).set_bg(roundrect_bg()):
                         tables, result_rows = [], []
                         for index, (deck, algorithm) in enumerate(zip(result_decks, result_algs)):
-                            with VSplit().set_content_align('lt').set_item_align('lt').set_sep(6).set_padding(0) as result_row:
+                            with VSplit().set_content_align(outer_align).set_item_align(outer_align).set_sep(row_sep).set_padding(0) as result_row:
                                 table = await draw_result_table(
                                     [deck], [algorithm], show_header=index == 0, bare=True,
                                     row_music_diffs=[music_diffs_to_compare[index]] if music_compare else None,
@@ -4060,10 +4136,15 @@ async def compose_deck_recommend_image(
                         columns = next(child for child in tables[0].items if isinstance(child, HSplit)).items
                         card_column = int(music_compare) + int(recommend_type != 'wl_bonus')
                         front_start = sum(column_widths[:card_column]) + 16 * card_column + columns[card_column].hpadding
+                        table_width = sum(column_widths) + 16 * max(0, len(column_widths) - 1)
                         for deck, result_row in zip(result_decks, result_rows):
                             with result_row:
-                                draw_wl_support_deck(deck, support_thumbnails, await get_result_support_limits(deck), front_start,
-                                                     colorize_bonus=not simulated_event)
+                                draw_wl_support_deck(
+                                    deck, support_thumbnails, await get_result_support_limits(deck), front_start,
+                                    colorize_bonus=not simulated_event,
+                                    table_width=table_width,
+                                    wide=use_wide_support,
+                                )
                 else:
                     await draw_result_table(result_decks, result_algs)
 
