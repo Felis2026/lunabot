@@ -1038,6 +1038,11 @@ class RegionMasterDataCollection:
         self.support_honor_groups                                           = RegionMasterDataWrapper(region, "supportHonorGroups")
         self.honor_backgrounds                                              = RegionMasterDataWrapper(region, "honorBackgrounds")
         self.honor_words                                                    = RegionMasterDataWrapper(region, "honorWords")
+        self.rank_match_seasons                                             = RegionMasterDataWrapper(region, "rankMatchSeasons")
+        self.rank_match_grades                                              = RegionMasterDataWrapper(region, "rankMatchGrades")
+        self.rank_match_classes                                             = RegionMasterDataWrapper(region, "rankMatchClasses")
+        self.rank_match_tiers                                               = RegionMasterDataWrapper(region, "rankMatchTiers")
+        self.rank_match_tier_bonus_points                                   = RegionMasterDataWrapper(region, "rankMatchTierBonusPoints")
 
     async def get(self, name: str):
         wrapper = RegionMasterDataWrapper(self._region, name)
