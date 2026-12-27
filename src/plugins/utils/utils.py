@@ -990,51 +990,107 @@ async def adump_json(data: dict, path: str):
     """
     return await run_in_pool(dump_json, data, path)
 
-async def download_json(url: str, *, decode_in_pool: bool = False, timings: dict | None = None) -> dict:
-    """
-    异步下载 JSON，decode_in_pool=True 时在线程解析响应。
+_DOWNLOAD_JSON_RETRYABLE_STATUSES = (429, 502, 503, 504)
+_DOWNLOAD_JSON_MAX_RETRY_WAIT_SECONDS = 10.0
 
-    timings 非空时写入下载、解析和线程等待秒数。
-    """
+
+def _get_github_token() -> str:
+    """读取用于 raw.githubusercontent.com 的可选 GitHub 访问凭证。"""
+    token = os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")
+    if token:
+        return token.strip()
+    return str(global_config.get('http.github_token', '', raise_exc=False) or '').strip()
+
+
+def _get_download_json_headers(url: str) -> dict:
+    """构造 JSON 下载请求头，仅对 raw.githubusercontent.com 附带 User-Agent 与可选凭证。"""
     headers = {
         'Accept-Language': 'en',
     }
-    started = time.perf_counter()
-    async with get_client_session().get(url, headers=headers, verify_ssl=False) as resp:
-        if resp.status != 200:
-            try:
-                detail = await resp.text()
-                detail = loads_json(detail)['detail']
-            except:
-                pass
+    if (urlsplit(url).hostname or '').lower() == 'raw.githubusercontent.com':
+        user_agent = str(global_config.get('http.user_agent', 'lunabot', raise_exc=False) or 'lunabot').strip()
+        headers['User-Agent'] = user_agent or 'lunabot'
+        token = _get_github_token()
+        if token:
+            headers['Authorization'] = f"Bearer {token}"
+    return headers
+
+
+async def _get_http_error_detail(resp: aiohttp.ClientResponse) -> str:
+    """提取 HTTP 错误响应文本，优先返回 JSON 中的 detail 或 message 字段。"""
+    detail = resp.reason or ''
+    try:
+        text = await resp.text()
+        if text:
+            detail = text
+            json_detail = loads_json(text)
+            if isinstance(json_detail, dict):
+                detail = json_detail.get('detail') or json_detail.get('message') or text
+    except Exception:
+        pass
+    return detail
+
+
+async def download_json(url: str, *, decode_in_pool: bool = False, timings: dict | None = None) -> dict:
+    """异步下载 JSON，遇到限流或上游瞬时故障时按退避策略重试。
+
+    decode_in_pool=True 时在线程池解析响应；timings 非空时写入下载、解析和线程等待秒数。
+    """
+    headers = _get_download_json_headers(url)
+    raw_attempts = global_config.get('http.download_json_retry_attempts', 3, raise_exc=False)
+    retry_attempts = max(1, int(3 if raw_attempts is None else raw_attempts))
+    raw_wait = global_config.get('http.download_json_retry_wait_seconds', 1, raise_exc=False)
+    retry_wait_seconds = max(0.0, float(1 if raw_wait is None else raw_wait))
+
+    for attempt in range(1, retry_attempts + 1):
+        started = time.perf_counter()
+        async with get_client_session().get(url, headers=headers, verify_ssl=False) as resp:
+            if resp.status == 200:
+                if decode_in_pool:
+                    if "text/plain" in resp.content_type:
+                        payload = await resp.text()
+                    elif "application/octet-stream" in resp.content_type:
+                        payload = await resp.read()
+                    else:
+                        payload = await resp.json(loads=lambda value: value)
+                    fetched = time.perf_counter()
+
+                    def parse():
+                        """在工作线程解析响应，单独记录解析与线程等待时间。"""
+                        parse_started = time.perf_counter()
+                        result = loads_json(payload)
+                        return result, time.perf_counter() - parse_started
+
+                    result, parse_seconds = await run_in_pool(parse)
+                    if timings is not None:
+                        timings.update(
+                            download=fetched - started,
+                            json_parse=parse_seconds,
+                            json_queue=max(0, time.perf_counter() - fetched - parse_seconds),
+                        )
+                    return result
+                if "text/plain" in resp.content_type:
+                    return loads_json(await resp.text())
+                if "application/octet-stream" in resp.content_type:
+                    return loads_json(io.BytesIO(await resp.read()).read())
+                return await resp.json()
+
+            detail = await _get_http_error_detail(resp)
+            if resp.status in _DOWNLOAD_JSON_RETRYABLE_STATUSES and attempt < retry_attempts:
+                retry_after = resp.headers.get("Retry-After") if resp.status == 429 else None
+                try:
+                    wait_seconds = float(retry_after) if retry_after else retry_wait_seconds * attempt
+                except ValueError:
+                    wait_seconds = retry_wait_seconds * attempt
+                wait_seconds = min(max(0.0, wait_seconds), _DOWNLOAD_JSON_MAX_RETRY_WAIT_SECONDS)
+                utils_logger.warning(
+                    f"下载 {url} 返回 {resp.status}，第 {attempt}/{retry_attempts} 次尝试失败，{wait_seconds:.1f} 秒后重试"
+                )
+                await asyncio.sleep(wait_seconds)
+                continue
+
             utils_logger.error(f"下载 {url} 失败: {resp.status} {detail}")
             raise HttpError(resp.status, detail)
-        if decode_in_pool:
-            if "text/plain" in resp.content_type:
-                payload = await resp.text()
-            elif "application/octet-stream" in resp.content_type:
-                payload = await resp.read()
-            else:
-                payload = await resp.json(loads=lambda value: value)
-            fetched = time.perf_counter()
-
-            def parse():
-                """在工作线程解析响应，单独记录解析与线程等待时间。"""
-                parse_started = time.perf_counter()
-                result = loads_json(payload)
-                return result, time.perf_counter() - parse_started
-
-            result, parse_seconds = await run_in_pool(parse)
-            if timings is not None:
-                timings.update(download=fetched-started, json_parse=parse_seconds,
-                               json_queue=max(0, time.perf_counter()-fetched-parse_seconds))
-            return result
-        if "text/plain" in resp.content_type:
-            return loads_json(await resp.text())
-        if "application/octet-stream" in resp.content_type:
-            import io
-            return loads_json(io.BytesIO(await resp.read()).read())
-        return await resp.json()
 
 def load_json_zstd(file_path: str) -> dict:
     with open(file_path, 'rb') as file:
