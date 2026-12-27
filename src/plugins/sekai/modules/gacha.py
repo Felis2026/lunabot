@@ -678,13 +678,22 @@ async def draw_gacha_full_list(ctx, gacha, left_column, state, page):
                 empty_text = ('没有符合条件的未持有成员' if state['conditions'] else f'本范围{rarity_name}成员已全部持有') if state.get('personal_profile') else (f'没有符合条件的{rarity_name}成员' if state['conditions'] else f'本范围没有{rarity_name}成员')
                 TextBox(empty_text, style)
             else:
+                unique_card_ids = list(dict.fromkeys(card_ids))
+                card_thumbs = await prepare_assets({
+                    card_id: (lambda cid=card_id: get_card_full_thumbnail(ctx, cid))
+                    for card_id in unique_card_ids
+                })
+                card_supplies = {
+                    card_id: await get_card_supply_type(ctx, card_id)
+                    for card_id in unique_card_ids
+                }
                 with Grid(col_count=grid['columns']).set_padding(0).set_sep(grid['gap'], 8).set_content_align('lt').set_item_align('lt'):
                     for card_id in card_ids:
-                        thumbnail = await get_card_full_thumbnail(ctx, card_id)
+                        thumbnail = card_thumbs[card_id]
+                        supply = card_supplies[card_id]
                         with VSplit().set_padding(0).set_sep(3).set_content_align('c').set_item_align('c'):
                             with Frame().set_content_align('rt'):
                                 ImageBox(thumbnail, size=(grid['thumb'], grid['thumb']), shadow=True)
-                                supply = await get_card_supply_type(ctx, card_id)
                                 if supply in ('term_limited', 'world_bloom_limited', 'collab_limited'):
                                     ImageBox(ctx.static_imgs.get('card/term_limited.png'), size=(int(grid['thumb'] * .6), None))
                                 elif supply in ('colorful_festival_limited', 'bloom_festival_limited'):

@@ -400,28 +400,44 @@ def get_education_progress_color(progress: float) -> tuple:
     return (255, 50, 50, 255)
 
 
-# 获取玩家挑战live信息，返回（rank, score, remain_jewel, remain_fragment）
 async def get_user_challenge_live_info(ctx: SekaiHandlerContext, profile: dict) -> Dict[int, Tuple[int, int, int, int]]:
+    """统计各角色挑战 Live 的最高阶段、最高分及未领取的水晶与心愿结晶数量。"""
     challenge_info = {}
     challenge_results = profile['userChallengeLiveSoloResults']
     challenge_stages = profile['userChallengeLiveSoloStages']
     challenge_rewards = profile['userChallengeLiveSoloHighScoreRewards']
+    all_rewards, rboxes_map = await asyncio.gather(
+        ctx.md.challenge_live_high_score_rewards.get(),
+        ctx.md.resource_boxes.get(),
+    )
+    challenge_rboxes = rboxes_map.get('challenge_live_high_score', {})
+    rewards_by_cid: Dict[int, List[dict]] = {}
+    for reward in all_rewards:
+        rewards_by_cid.setdefault(reward['characterId'], []).append(reward)
+
     for cid in range(1, 27):
         stages = find_by(challenge_stages, 'characterId', cid, mode='all')
         rank = max([stage['rank'] for stage in stages]) if stages else 0
         result = find_by(challenge_results, 'characterId', cid)
         score = result['highScore'] if result else 0
         remain_jewel, remain_fragment = 0, 0
-        completed_reward_ids = [item['challengeLiveHighScoreRewardId'] for item in find_by(challenge_rewards, 'characterId', cid, mode='all')]
-        for reward in await ctx.md.challenge_live_high_score_rewards.get():
-            if reward['id'] in completed_reward_ids or reward['characterId'] != cid:
+        completed_reward_ids = {
+            item['challengeLiveHighScoreRewardId']
+            for item in find_by(challenge_rewards, 'characterId', cid, mode='all')
+        }
+        for reward in rewards_by_cid.get(cid, ()):
+            if reward['id'] in completed_reward_ids:
                 continue
-            res_box = await get_res_box_info(ctx, 'challenge_live_high_score', reward['resourceBoxId'])
-            for res in res_box:
-                if res['type'] == 'jewel':
-                    remain_jewel += res['quantity']
-                if res['type'] == 'material' and res['id'] == 15:
-                    remain_fragment += res['quantity']
+            box = challenge_rboxes.get(int(reward['resourceBoxId']))
+            if not box or box.get('resourceBoxType') != 'expand':
+                continue
+            for detail in box.get('details', ()):
+                res_type = detail.get('resourceType')
+                qty = detail.get('resourceQuantity', 0)
+                if res_type == 'jewel':
+                    remain_jewel += qty
+                elif res_type == 'material' and detail.get('resourceId') == 15:
+                    remain_fragment += qty
         challenge_info[cid] = (rank, score, remain_jewel, remain_fragment)
     return challenge_info
 

@@ -3378,17 +3378,33 @@ async def compose_deck_recommend_image(
     challenge_music_info = {}
     challenge_music_row_covers = {}
     if compare_challenge_musics and recommend_type == 'challenge_all':
+        unique_challenge_mids = list(dict.fromkeys(mid for mid, _ in challenge_music_candidates))
+        cover_requests = {
+            ('jp', mid): (lambda m=mid: get_music_cover_thumb(jp_ctx, m))
+            for mid in unique_challenge_mids
+        }
+        if ctx.region != 'jp':
+            for mid in unique_challenge_mids:
+                cover_requests[(ctx.region, mid)] = (lambda m=mid: get_music_cover_thumb(ctx, m))
+        prepared_challenge_covers = await prepare_assets(cover_requests)
         for mid, diff in challenge_music_candidates:
             music = await jp_ctx.md.musics.find_by_id(mid)
             challenge_music_info[(mid, diff)] = (
                 truncate(music['title'], 20),
-                await get_music_cover_thumb(jp_ctx, mid),
+                prepared_challenge_covers[('jp', mid)],
                 {540: '虚无', 104: '10th'}.get(mid, truncate(music['title'], 6)),
             )
             # 表格封面使用查询区服素材，顶部歌曲标题和封面沿用日服资源。
-            challenge_music_row_covers[(mid, diff)] = await get_music_cover_thumb(ctx, mid)
+            challenge_music_row_covers[(mid, diff)] = prepared_challenge_covers[(ctx.region, mid)]
 
-    if not music_compare:
+    compare_music_covers = {}
+    if music_compare:
+        unique_compare_mids = list(dict.fromkeys(mid for mid, _, _ in music_diffs_to_compare))
+        compare_music_covers = await prepare_assets({
+            mid: (lambda m=mid: get_music_cover_thumb(jp_ctx, m))
+            for mid in unique_compare_mids
+        })
+    else:
         # 获取一般情况音乐标题和封面
         if options.music_id == OMAKASE_MUSIC_ID:
             music_title = "おまかせ（所有歌曲平均）"
@@ -3933,9 +3949,12 @@ async def compose_deck_recommend_image(
                                             music = await jp_ctx.md.musics.find_by_id(mid)
                                             music_title = music['title'] + f" ({diff.upper()})"
                                             with VSplit().set_content_align('c').set_item_align('c').set_sep(8).set_padding(0).set_h(gh):
+                                                cover_img = compare_music_covers.get(mid)
+                                                if cover_img is None:
+                                                    cover_img = await get_music_cover_thumb(jp_ctx, mid)
                                                 with Frame().set_content_align('c'):
                                                     Spacer(w=64, h=64).set_bg(FillBg(fill=DIFF_COLORS[diff])).set_offset((3, 3))
-                                                    ImageBox(await get_music_cover_thumb(jp_ctx, mid), size=(64, 64)).set_offset((-3, -3))
+                                                    ImageBox(cover_img, size=(64, 64)).set_offset((-3, -3))
                                                 text = f"{mid}"
                                                 if marg: text = f"{truncate(marg, 8)} → " + text
                                                 TextBox(text, TextStyle(font=DEFAULT_FONT, size=15, color=(75, 75, 75)))

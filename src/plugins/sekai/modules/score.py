@@ -308,19 +308,29 @@ async def compose_custom_room_score_control_image(ctx: SekaiHandlerContext, targ
     MUSIC_NUM_PER_EVENT_RATE = 3
     event_rate_music_list_map: dict[int, list[dict]] = {}
     ok_results = []
+    cover_mids: list[int] = []
     for event_rate, event_bonus in results:
         if event_rate not in event_rate_music_list_map:
             for meta in find_by(music_metas, "event_rate", event_rate, mode='all')[:MUSIC_NUM_PER_EVENT_RATE]:
-                if not await is_valid_music(ctx, meta['music_id'], leak=False):
+                mid = meta['music_id']
+                if not await is_valid_music(ctx, mid, leak=False):
                     continue
-                music = await ctx.md.musics.find_by_id(meta['music_id'])
+                music = await ctx.md.musics.find_by_id(mid)
                 event_rate_music_list_map.setdefault(event_rate, []).append({
-                    'music_id': meta['music_id'],
+                    'music_id': mid,
                     'music_title': music['title'],
-                    'music_cover': await get_music_cover_thumb(ctx, meta['music_id']),
                 })
+                if mid not in cover_mids:
+                    cover_mids.append(mid)
         if event_rate in event_rate_music_list_map:
             ok_results.append((event_rate, event_bonus))
+    prepared_covers = await prepare_assets({
+        mid: (lambda m=mid: get_music_cover_thumb(ctx, m))
+        for mid in cover_mids
+    })
+    for music_list in event_rate_music_list_map.values():
+        for item in music_list:
+            item['music_cover'] = prepared_covers[item['music_id']]
     results = ok_results
 
     style1 = TextStyle(font=DEFAULT_BOLD_FONT, size=20, color=BLACK)
@@ -377,20 +387,29 @@ async def compose_custom_room_score_control_image(ctx: SekaiHandlerContext, targ
     return await canvas.get_img()
     
 
-# 合成歌曲meta图片
 async def compose_music_meta_image(ctx: SekaiHandlerContext, mids: list[int]) -> Image.Image:
+    """按给定歌曲编号列表绘制歌曲周回与加分 Meta 信息图。"""
+    all_music_metas = await musicmetas_json.get()
+    music_entries = []
+    for mid in mids:
+        music = await ctx.md.musics.find_by_id(mid)
+        metas = find_by(all_music_metas, "music_id", mid, mode='all')
+        assert_and_reply(metas, f"找不到歌曲ID={mid}的Meta数据")
+        music_entries.append((mid, music['title'], metas))
+
+    unique_mids = list(dict.fromkeys(mid for mid, _, _ in music_entries))
+    music_covers = await prepare_assets({
+        mid: (lambda m=mid: get_music_cover_thumb(ctx, m))
+        for mid in unique_mids
+    })
+
+    style1 = TextStyle(font=DEFAULT_BOLD_FONT, size=20, color=BLACK)
+    style2 = TextStyle(font=DEFAULT_FONT,      size=20, color=(50, 50, 50))
+
     with Canvas(bg=SEKAI_BLUE_BG).set_padding(BG_PADDING) as canvas:
         with HSplit().set_content_align('lt').set_item_align('lt').set_sep(8):
-            for mid in mids:
-                music = await ctx.md.musics.find_by_id(mid)
-                music_title = music['title']
-                music_cover = await get_music_cover_thumb(ctx, mid)
-
-                style1 = TextStyle(font=DEFAULT_BOLD_FONT, size=20, color=BLACK)
-                style2 = TextStyle(font=DEFAULT_FONT,      size=20, color=(50, 50, 50))
-                
-                metas = find_by(await musicmetas_json.get(), "music_id", mid, mode='all')
-                assert_and_reply(metas, f"找不到歌曲ID={mid}的Meta数据")
+            for mid, music_title, metas in music_entries:
+                music_cover = music_covers[mid]
 
                 with VSplit().set_content_align('lt').set_item_align('lt').set_sep(8).set_bg(roundrect_bg()).set_padding(16):
                     # 歌曲标题

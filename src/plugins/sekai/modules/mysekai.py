@@ -1900,11 +1900,31 @@ async def compose_mysekai_door_upgrade_image(ctx: SekaiHandlerContext, qid: int,
         cache_key = f"{ctx.region}_pjsk_msg_{layout}_{mode}_{hashlib.sha256(content).hexdigest()[:16]}"
     return await canvas.get_img(cache_key=cache_key)
 
+async def _fetch_mysekai_info_and_basic_profile(
+    ctx: SekaiHandlerContext,
+    qid: int,
+    *,
+    mysekai_first: bool = True,
+) -> Tuple[dict, str, dict]:
+    """先校验绑定账号，再并发拉取 MySekai 抓包数据与基础资料，按指定优先级传播异常。"""
+    uid = await get_player_bind_id(ctx)
+    ms_res, bp_res = await asyncio.gather(
+        get_mysekai_info(ctx, qid, raise_exc=True),
+        get_basic_profile(ctx, uid),
+        return_exceptions=True,
+    )
+    first, second = (ms_res, bp_res) if mysekai_first else (bp_res, ms_res)
+    if isinstance(first, BaseException):
+        raise first
+    if isinstance(second, BaseException):
+        raise second
+    mysekai_info, pmsg = ms_res
+    return mysekai_info, pmsg, bp_res
+
+
 async def compose_mysekai_musicrecord_image(ctx: SekaiHandlerContext, qid: int, show_id: bool = False) -> Image.Image:
     """绘制玩家 MySekai 唱片列表，show_id 控制歌曲编号展示。"""
-    mysekai_info, pmsg = await get_mysekai_info(ctx, qid, raise_exc=True)
-    uid = await get_player_bind_id(ctx)
-    basic_profile = await get_basic_profile(ctx, uid)
+    mysekai_info, pmsg, basic_profile = await _fetch_mysekai_info_and_basic_profile(ctx, qid, mysekai_first=True)
     user_records = mysekai_info['updatedResources'].get('userMysekaiMusicRecords', [])
 
     category_mids = { tag: [] for tag in MUSIC_TAG_UNIT_MAP.keys() }
@@ -1985,9 +2005,7 @@ async def compose_mysekai_talk_list_image(
     show_all_talks: bool = False,
 ) -> Image.Image:
     """按角色或组合筛选 MySekai 对话，绘制玩家对话列表。"""
-    uid = await get_player_bind_id(ctx)
-    basic_profile = await get_basic_profile(ctx, uid)
-    mysekai_info, mimsg = await get_mysekai_info(ctx, qid, raise_exc=True)
+    mysekai_info, mimsg, basic_profile = await _fetch_mysekai_info_and_basic_profile(ctx, qid, mysekai_first=False)
     assert_and_reply(
         'updatedResources' in mysekai_info,
         "你的Mysekai抓包数据不完整，请尝试退出游戏到标题界面后重新上传抓包数据"

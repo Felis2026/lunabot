@@ -426,6 +426,21 @@ class RegionMasterDbManager:
                 version_update_interval=timedelta(minutes=region_config.get("version_update_interval", 10))
             )
         return cls._all_mgrs[region]
+
+
+@repeat_with_interval(360, "刷新MasterDB数据源版本", logger, delay=15)
+async def refresh_active_masterdb_versions():
+    """后台定时刷新已激活区服及国服的数据源版本，降低前台请求触发远程版本检查的概率。"""
+    config = asset_config.get_all()
+    active_regions = set(RegionMasterDbManager._all_mgrs.keys())
+    if isinstance(config, dict) and isinstance(config.get("cn"), dict) and "masterdata" in config["cn"]:
+        active_regions.add("cn")
+    if not active_regions:
+        return
+    await asyncio.gather(
+        *(RegionMasterDbManager.get(region).update() for region in sorted(active_regions)),
+        return_exceptions=True,
+    )
             
 class MasterDataManager:
     """
@@ -478,16 +493,26 @@ class MasterDataManager:
 
     # 候选数据准备与内存切换。
 
-    def _prepare_candidate(self, region: str, raw_data, version: str, source_identity: str | None = None):
+    def _prepare_candidate(
+        self,
+        region: str,
+        raw_data,
+        version: str,
+        source_identity: str | None = None,
+        *,
+        copy_raw: bool = True,
+    ):
         """转换候选数据并建立索引和排序结果，保持当前生效数据不变。
 
+        copy_raw 为 True 时先深拷贝原始数据，保护待落盘的上游数据免受原地修改。
         返回 (转换后数据, 索引, 排序结果, 版本)，转换结果为 None 时抛出 ValueError。
         """
         map_fn = self.map_fn.get('all', self.map_fn.get(region))
         data = raw_data
         if map_fn:
-            # 部分映射会原地修改记录；磁盘及待保存状态必须仍持有上游原始格式。
-            data = deepcopy(raw_data)
+            # 部分映射会原地修改记录；待保存状态必须继续持有上游原始格式。
+            if copy_raw:
+                data = deepcopy(raw_data)
             if self.name == "costume3ds" and region in COMPACT_DATA_REGIONS:
                 data = map_fn(data, version=version,
                               source_identity=source_identity or f'candidate:{id(raw_data)}')
@@ -557,7 +582,7 @@ class MasterDataManager:
             if signature != (after.st_size, after.st_mtime_ns):
                 raise RuntimeError("MasterData 文件在读取期间发生变化")
             identity = f'file:{signature[0]}:{signature[1]}'
-            return self._prepare_candidate(region, raw_data, version, identity), signature, version
+            return self._prepare_candidate(region, raw_data, version, identity, copy_raw=False), signature, version
 
         started = time.perf_counter()
         snapshot, signature, file_version = await run_in_pool(load_candidate)

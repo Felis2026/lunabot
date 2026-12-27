@@ -3558,8 +3558,11 @@ def get_player_frames(ctx: SekaiHandlerContext, uid: str, detail_profile: Option
             player_frame_db.set(ctx.region, all_cached_frames)
     return cached_frames.get('frames', [])
 
-# 获取头像框图片，失败返回None
+_PLAYER_FRAME_TASKS: Dict[Tuple[str, int], asyncio.Task] = {}
+
+
 async def get_player_frame_image(ctx: SekaiHandlerContext, frame_id: int, frame_w: int) -> Image.Image | None:
+    """获取或并发合成玩家头像框图片并原子缓存到磁盘，失败时返回 None。"""
     try:
         frame = await ctx.md.player_frames.find_by_id(frame_id)
         frame_group = await ctx.md.player_frame_groups.find_by_id(frame['playerFrameGroupId'])
@@ -3579,59 +3582,95 @@ async def get_player_frame_image(ctx: SekaiHandlerContext, frame_id: int, frame_
         if os.path.exists(cache_path):
             img = open_image(cache_path)
         else:
-            base = await ctx.rip.img(asset_path + "horizontal/frame_base.png", allow_error=False)
-            ct = await ctx.rip.img(asset_path + "vertical/frame_centertop.png", allow_error=False)
-            lb = await ctx.rip.img(asset_path + "vertical/frame_leftbottom.png", allow_error=False)
-            lt = await ctx.rip.img(asset_path + "vertical/frame_lefttop.png", allow_error=False)
-            rb = await ctx.rip.img(asset_path + "vertical/frame_rightbottom.png", allow_error=False)
-            rt = await ctx.rip.img(asset_path + "vertical/frame_righttop.png", allow_error=False)
+            task_key = (ctx.region, int(frame_id))
+            task = _PLAYER_FRAME_TASKS.get(task_key)
+            if task is None:
+                async def _build_and_cache_frame() -> Image.Image:
+                    parts = await prepare_assets({
+                        'base': lambda: ctx.rip.img(asset_path + "horizontal/frame_base.png", allow_error=False),
+                        'ct': lambda: ctx.rip.img(asset_path + "vertical/frame_centertop.png", allow_error=False),
+                        'lb': lambda: ctx.rip.img(asset_path + "vertical/frame_leftbottom.png", allow_error=False),
+                        'lt': lambda: ctx.rip.img(asset_path + "vertical/frame_lefttop.png", allow_error=False),
+                        'rb': lambda: ctx.rip.img(asset_path + "vertical/frame_rightbottom.png", allow_error=False),
+                        'rt': lambda: ctx.rip.img(asset_path + "vertical/frame_righttop.png", allow_error=False),
+                    })
+                    base = parts['base']
+                    ct = parts['ct']
+                    lb = parts['lb']
+                    lt = parts['lt']
+                    rb = parts['rb']
+                    rt = parts['rt']
 
-            try:
-                ct = (await run_in_pool(shrink_image, ct, 10, 0)).image
-            except Exception as e:
-                logger.warning(f"合成playerFrame_{frame_id}时为ct执行shrink失败（可能导致错位）: {get_exc_desc(e)}")
-            
-            ct = resize_keep_ratio(ct, scale, mode='scale')
-            lt = resize_keep_ratio(lt, scale, mode='scale')
-            lb = resize_keep_ratio(lb, scale, mode='scale')
-            rt = resize_keep_ratio(rt, scale, mode='scale')
-            rb = resize_keep_ratio(rb, scale, mode='scale')
+                    try:
+                        ct = (await run_in_pool(shrink_image, ct, 10, 0)).image
+                    except Exception as e:
+                        logger.warning(f"合成playerFrame_{frame_id}时为ct执行shrink失败（可能导致错位）: {get_exc_desc(e)}")
 
-            bw = base.width
-            base_lt = base.crop((0, 0, corner, corner))
-            base_rt = base.crop((bw-corner, 0, bw, corner))
-            base_lb = base.crop((0, bw-corner, corner, bw))
-            base_rb = base.crop((bw-corner, bw-corner, bw, bw))
-            base_l = base.crop((0, corner, corner, bw-corner))
-            base_r = base.crop((bw-corner, corner, bw, bw-corner))
-            base_t = base.crop((corner, 0, bw-corner, corner))
-            base_b = base.crop((corner, bw-corner, bw-corner, bw))
+                    ct = resize_keep_ratio(ct, scale, mode='scale')
+                    lt = resize_keep_ratio(lt, scale, mode='scale')
+                    lb = resize_keep_ratio(lb, scale, mode='scale')
+                    rt = resize_keep_ratio(rt, scale, mode='scale')
+                    rb = resize_keep_ratio(rb, scale, mode='scale')
 
-            p = Painter(size=(w, w))
+                    bw = base.width
+                    base_lt = base.crop((0, 0, corner, corner))
+                    base_rt = base.crop((bw-corner, 0, bw, corner))
+                    base_lb = base.crop((0, bw-corner, corner, bw))
+                    base_rb = base.crop((bw-corner, bw-corner, bw, bw))
+                    base_l = base.crop((0, corner, corner, bw-corner))
+                    base_r = base.crop((bw-corner, corner, bw, bw-corner))
+                    base_t = base.crop((corner, 0, bw-corner, corner))
+                    base_b = base.crop((corner, bw-corner, bw-corner, bw))
 
-            p.move_region((border, border), (inner_w, inner_w))
-            p.paste(base_lt, (0, 0), (corner2, corner2))
-            p.paste(base_rt, (inner_w-corner2, 0), (corner2, corner2))
-            p.paste(base_lb, (0, inner_w-corner2), (corner2, corner2))
-            p.paste(base_rb, (inner_w-corner2, inner_w-corner2), (corner2, corner2))
-            p.paste(base_l.resize((corner2, inner_w-2*corner2)), (0, corner2))
-            p.paste(base_r.resize((corner2, inner_w-2*corner2)), (inner_w-corner2, corner2))
-            p.paste(base_t.resize((inner_w-2*corner2, corner2)), (corner2, 0))
-            p.paste(base_b.resize((inner_w-2*corner2, corner2)), (corner2, inner_w-corner2))
-            p.restore_region()
+                    p = Painter(size=(w, w))
 
-            p.paste(lb, (border2, w-border2-lb.height))
-            p.paste(rb, (w-border2-rb.width, w-border2-rb.height))
-            p.paste(lt, (border2, border2))
-            p.paste(rt, (w-border2-rt.width, border2))
-            p.paste(ct, ((w-ct.width)//2, border2-ct.height//2))
+                    p.move_region((border, border), (inner_w, inner_w))
+                    p.paste(base_lt, (0, 0), (corner2, corner2))
+                    p.paste(base_rt, (inner_w-corner2, 0), (corner2, corner2))
+                    p.paste(base_lb, (0, inner_w-corner2), (corner2, corner2))
+                    p.paste(base_rb, (inner_w-corner2, inner_w-corner2), (corner2, corner2))
+                    p.paste(base_l.resize((corner2, inner_w-2*corner2)), (0, corner2))
+                    p.paste(base_r.resize((corner2, inner_w-2*corner2)), (inner_w-corner2, corner2))
+                    p.paste(base_t.resize((inner_w-2*corner2, corner2)), (corner2, 0))
+                    p.paste(base_b.resize((inner_w-2*corner2, corner2)), (corner2, inner_w-corner2))
+                    p.restore_region()
 
-            img = await p.get()
-            create_parent_folder(cache_path)
-            img.save(cache_path)
+                    p.paste(lb, (border2, w-border2-lb.height))
+                    p.paste(rb, (w-border2-rb.width, w-border2-rb.height))
+                    p.paste(lt, (border2, border2))
+                    p.paste(rt, (w-border2-rt.width, border2))
+                    p.paste(ct, ((w-ct.width)//2, border2-ct.height//2))
 
-        img = resize_keep_ratio(img, frame_w / inner_w, mode='scale')
-        return img
+                    composed = await p.get()
+                    create_parent_folder(cache_path)
+                    tmp_path = f"{cache_path}.{os.getpid()}.{id(composed)}.tmp.png"
+                    try:
+                        composed.save(tmp_path, format="PNG")
+                        os.replace(tmp_path, cache_path)
+                    except Exception:
+                        try:
+                            if os.path.exists(tmp_path):
+                                os.remove(tmp_path)
+                        except OSError:
+                            pass
+                        raise
+                    return composed
+
+                # 创建任务与写入映射之间没有 await，并发未命中同一头像框时只会启动一次合成。
+                task = asyncio.create_task(_build_and_cache_frame())
+                _PLAYER_FRAME_TASKS[task_key] = task
+
+                def _cleanup_frame_task(done_task: asyncio.Task, key: Tuple[str, int] = task_key):
+                    if _PLAYER_FRAME_TASKS.get(key) is done_task:
+                        _PLAYER_FRAME_TASKS.pop(key, None)
+                    if not done_task.cancelled():
+                        done_task.exception()
+
+                task.add_done_callback(_cleanup_frame_task)
+            img = await asyncio.shield(task)
+
+        scaled = resize_keep_ratio(img, frame_w / inner_w, mode='scale')
+        return scaled.copy() if scaled is img else scaled
 
     except:
         logger.print_exc(f"获取playerFrame {frame_id} 失败")

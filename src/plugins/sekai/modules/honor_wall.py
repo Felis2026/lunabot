@@ -21,11 +21,16 @@ from collections import Counter
 from . import event as event_mod
 from .honor import HONOR_DIFF_SCORE_MAP, compose_full_honor_image
 from .profile import (
+    PlayerAvatarInfo,
     assert_self_bound_account_only,
     get_basic_profile,
     get_detailed_profile,
     get_detailed_profile_card,
     get_detailed_profile_card_filter,
+    get_player_avatar_info_by_detailed_profile,
+    get_player_frame_image,
+    get_player_frames,
+    get_selected_custom_avatar_frame,
 )
 from .wl_args import (
     build_world_bloom_turn_index,
@@ -638,6 +643,15 @@ async def get_honor_md_index(ctx: SekaiHandlerContext) -> dict:
     return index
 
 
+@async_task("预热称号MasterData索引", logger, delay=18)
+async def _warmup_default_honor_md_index():
+    """启动后延迟加载国服称号衍生索引，降低首次查询的冷启动耗时。"""
+    try:
+        await get_honor_md_index(SekaiHandlerContext.from_region("cn"))
+    except Exception as exc:
+        logger.warning(f"预热国服称号MasterData索引失败: {get_exc_desc(exc)}")
+
+
 # ================================ 通用排版组件 ================================ #
 
 def _draw_pill(label: str, kind: str, font_size: int = 12):
@@ -1161,6 +1175,37 @@ def _chunk_list(items: list, chunk_size: int) -> List[list]:
 
 # ================================ 个人视图渲染 ================================ #
 
+async def _prepare_profile_card_avatar(
+    ctx: SekaiHandlerContext,
+    prof: Optional[dict],
+) -> Optional[PlayerAvatarInfo]:
+    """在画布外并发预热资料卡所需的队长头像与装备头像框缓存，禁止创建任何绘图组件。"""
+    if (
+        not isinstance(prof, dict)
+        or not prof.get("userGamedata")
+        or not prof.get("userDecks")
+        or not prof.get("userCards")
+    ):
+        return None
+    uid = (prof.get("userGamedata") or {}).get("userId")
+    frame_coro = None
+    if uid is not None and not get_selected_custom_avatar_frame(ctx.region, uid):
+        frames = get_player_frames(ctx, uid, prof)
+        equipped = find_by(frames, "playerFrameAttachStatus", "first")
+        if equipped and equipped.get("playerFrameId"):
+            frame_coro = get_player_frame_image(ctx, equipped["playerFrameId"], 85)
+
+    tasks = [get_player_avatar_info_by_detailed_profile(ctx, prof)]
+    if frame_coro is not None:
+        tasks.append(frame_coro)
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    avatar_res = results[0]
+    if isinstance(avatar_res, BaseException):
+        # 异常交由画布内的 get_detailed_profile_card 按原有路径统一报错。
+        return None
+    return avatar_res
+
+
 async def compose_honor_overview_image(
     ctx: SekaiHandlerContext,
     prof: dict,
@@ -1199,7 +1244,10 @@ async def compose_honor_overview_image(
     for r in top_recent:
         specs.append((("recent", r), {"honorId": r["honorId"], "honorLevel": r["level"], "profileHonorType": "normal"}))
 
-    rendered_all = await _batch_compose_honors(ctx, specs, is_main=True, profile=prof)
+    rendered_all, avatar_info = await asyncio.gather(
+        _batch_compose_honors(ctx, specs, is_main=True, profile=prof),
+        _prepare_profile_card_avatar(ctx, prof),
+    )
     ev_rendered = [(r, im) for (tag, r), im in rendered_all if tag == "ev"]
     bond_rendered = [(r, im) for (tag, r), im in rendered_all if tag == "bond"]
     char_rendered = [(r, im) for (tag, r), im in rendered_all if tag == "char"]
@@ -1222,7 +1270,7 @@ async def compose_honor_overview_image(
 
     with Canvas(bg=SEKAI_BLUE_BG).set_padding(BG_PADDING) as canvas:
         with VSplit().set_sep(16).set_content_align("lt").set_item_align("lt"):
-            await get_detailed_profile_card(ctx, prof, pmsg)
+            await get_detailed_profile_card(ctx, prof, pmsg, avatar_info=avatar_info)
 
             with VSplit().set_w(HONOR_OUTER_W).set_padding(16).set_sep(16).set_bg(roundrect_bg()).set_item_align("l"):
                 with VSplit().set_w(HONOR_PANEL_W).set_padding(20).set_sep(14).set_bg(roundrect_bg()).set_item_align("l"):
@@ -1288,7 +1336,14 @@ async def _render_event_honors_single_canvas(
         (r, {"honorId": r["honorId"], "honorLevel": r["level"], "profileHonorType": "normal"})
         for r in page_items
     ]
-    rendered = await _batch_compose_honors(ctx, pairs, is_main=is_main, profile=prof)
+    if show_header:
+        rendered, avatar_info = await asyncio.gather(
+            _batch_compose_honors(ctx, pairs, is_main=is_main, profile=prof),
+            _prepare_profile_card_avatar(ctx, prof),
+        )
+    else:
+        rendered = await _batch_compose_honors(ctx, pairs, is_main=is_main, profile=prof)
+        avatar_info = None
     cols = HONOR_MAIN_COLS if is_main else HONOR_SUB_COLS
     col_gap = HONOR_MAIN_GAP if is_main else HONOR_SUB_GAP
     row_gap = 14 if compact_row_gap else (HONOR_MAIN_ROW_GAP if is_main else HONOR_SUB_ROW_GAP)
@@ -1296,7 +1351,7 @@ async def _render_event_honors_single_canvas(
     with Canvas(bg=SEKAI_BLUE_BG).set_padding(BG_PADDING) as canvas:
         with VSplit().set_sep(16).set_content_align("lt").set_item_align("lt"):
             if show_header:
-                await get_detailed_profile_card(ctx, prof, pmsg)
+                await get_detailed_profile_card(ctx, prof, pmsg, avatar_info=avatar_info)
 
             with VSplit().set_w(HONOR_OUTER_W).set_padding(16).set_sep(16).set_bg(roundrect_bg()).set_item_align("l"):
                 if show_header:
@@ -1555,9 +1610,16 @@ async def compose_bonds_honors_images(
             )
             for rec in chunk
         ]
-        rendered = await _batch_compose_honors(ctx, pairs, is_main=is_main, profile=prof)
         is_first = (idx == 1) or (not compact_mode)
         is_last = (idx == total_pages) or (not compact_mode)
+        if is_first:
+            rendered, avatar_info = await asyncio.gather(
+                _batch_compose_honors(ctx, pairs, is_main=is_main, profile=prof),
+                _prepare_profile_card_avatar(ctx, prof),
+            )
+        else:
+            rendered = await _batch_compose_honors(ctx, pairs, is_main=is_main, profile=prof)
+            avatar_info = None
         sec2_title = base_sec2 if is_first else f"{base_sec2}（续 第 {idx} / {total_pages} 页）"
         sec2_right = (
             f"共 {len(items)} 组  {sort_desc}"
@@ -1567,7 +1629,7 @@ async def compose_bonds_honors_images(
         with Canvas(bg=SEKAI_BLUE_BG).set_padding(BG_PADDING) as canvas:
             with VSplit().set_sep(16).set_content_align("lt").set_item_align("lt"):
                 if is_first:
-                    await get_detailed_profile_card(ctx, prof, pmsg)
+                    await get_detailed_profile_card(ctx, prof, pmsg, avatar_info=avatar_info)
                 with VSplit().set_w(HONOR_OUTER_W).set_padding(16).set_sep(16).set_bg(roundrect_bg()).set_item_align("l"):
                     if is_first:
                         with VSplit().set_w(HONOR_PANEL_W).set_padding(20).set_sep(14).set_bg(roundrect_bg()).set_item_align("l"):
@@ -1635,7 +1697,10 @@ async def compose_character_honors_image(
         (("support", r), {"honorId": r["honorId"], "honorLevel": r["level"], "profileHonorType": "normal"})
         for r in supports
     ]
-    rendered_all = await _batch_compose_honors(ctx, specs, is_main=is_main, profile=prof)
+    rendered_all, avatar_info = await asyncio.gather(
+        _batch_compose_honors(ctx, specs, is_main=is_main, profile=prof),
+        _prepare_profile_card_avatar(ctx, prof),
+    )
     rendered = [(r, im) for (tag, r), im in rendered_all if tag == "char"]
     rendered_supports = [(r, im) for (tag, r), im in rendered_all if tag == "support"]
 
@@ -1655,7 +1720,7 @@ async def compose_character_honors_image(
 
     with Canvas(bg=SEKAI_BLUE_BG).set_padding(BG_PADDING) as canvas:
         with VSplit().set_sep(16).set_content_align("lt").set_item_align("lt"):
-            await get_detailed_profile_card(ctx, prof, pmsg)
+            await get_detailed_profile_card(ctx, prof, pmsg, avatar_info=avatar_info)
 
             with VSplit().set_w(HONOR_OUTER_W).set_padding(16).set_sep(16).set_bg(roundrect_bg()).set_item_align("l"):
                 with VSplit().set_w(HONOR_PANEL_W).set_padding(20).set_sep(14).set_bg(roundrect_bg()).set_item_align("l"):
@@ -1764,7 +1829,10 @@ async def compose_achievement_honors_images(
         for r in multi_list
     ]
 
-    rendered_all = await _batch_compose_honors(ctx, specs, is_main=is_main, profile=render_prof)
+    rendered_all, avatar_info = await asyncio.gather(
+        _batch_compose_honors(ctx, specs, is_main=is_main, profile=render_prof),
+        _prepare_profile_card_avatar(ctx, prof),
+    )
     r_growth = [(r, im) for (tag, r), im in rendered_all if tag == "growth"]
     r_skill = [(r, im) for (tag, r), im in rendered_all if tag == "skill"]
     r_multi = [(r, im) for (tag, r), im in rendered_all if tag == "multi"]
@@ -1782,7 +1850,7 @@ async def compose_achievement_honors_images(
 
     with Canvas(bg=SEKAI_BLUE_BG).set_padding(BG_PADDING) as canvas:
         with VSplit().set_sep(16).set_content_align("lt").set_item_align("lt"):
-            await get_detailed_profile_card(ctx, prof, pmsg)
+            await get_detailed_profile_card(ctx, prof, pmsg, avatar_info=avatar_info)
 
             with VSplit().set_w(HONOR_OUTER_W).set_padding(16).set_sep(16).set_bg(roundrect_bg()).set_item_align("l"):
                 with VSplit().set_w(HONOR_PANEL_W).set_padding(20).set_sep(14).set_bg(roundrect_bg()).set_item_align("l"):
@@ -1838,9 +1906,16 @@ async def compose_birthday_honors_images(
             (r, {"honorId": r["honorId"], "honorLevel": r["level"], "profileHonorType": "normal"})
             for r in chunk
         ]
-        rendered = await _batch_compose_honors(ctx, pairs, is_main=is_main, profile=prof)
         is_first = idx == 1
         is_last = idx == total_pages
+        if is_first:
+            rendered, avatar_info = await asyncio.gather(
+                _batch_compose_honors(ctx, pairs, is_main=is_main, profile=prof),
+                _prepare_profile_card_avatar(ctx, prof),
+            )
+        else:
+            rendered = await _batch_compose_honors(ctx, pairs, is_main=is_main, profile=prof)
+            avatar_info = None
         sec_title = f"生日称号{size_suffix}" if is_first else f"生日称号{size_suffix}（续 第 {idx} / {total_pages} 页）"
         sec_right = (
             f"共 {len(items)} 枚  按获得时间降序"
@@ -1850,7 +1925,7 @@ async def compose_birthday_honors_images(
         with Canvas(bg=SEKAI_BLUE_BG).set_padding(BG_PADDING) as canvas:
             with VSplit().set_sep(16).set_content_align("lt").set_item_align("lt"):
                 if is_first:
-                    await get_detailed_profile_card(ctx, prof, pmsg)
+                    await get_detailed_profile_card(ctx, prof, pmsg, avatar_info=avatar_info)
 
                 with VSplit().set_w(HONOR_OUTER_W).set_padding(16).set_sep(16).set_bg(roundrect_bg()).set_item_align("l"):
                     with VSplit().set_w(HONOR_PANEL_W).set_padding(20).set_sep(16).set_bg(roundrect_bg()).set_item_align("l"):
@@ -2936,6 +3011,46 @@ async def _get_personal_profile_or_style_fallback(
     raise ReplyException(f"{err}\n发送“/称号样式 活动简称 / 角色名 / 团体名”可免抓包直接查看公开称号样式")
 
 
+async def _prepare_personal_profile_and_md(
+    ctx: SekaiHandlerContext,
+    *,
+    fallback_style_args: Optional[str] = None,
+) -> Tuple[dict, Optional[dict], str, Optional[str]]:
+    """先校验本人账号限制，再并发加载称号衍生索引与本人抓包数据。"""
+    assert_self_bound_account_only(ctx)
+    md_res, prof_res = await asyncio.gather(
+        get_honor_md_index(ctx),
+        get_detailed_profile(
+            ctx,
+            ctx.user_id,
+            raise_exc=False,
+            filter=HONOR_SUITE_FILTER,
+            strict=False,
+        ),
+        return_exceptions=True,
+    )
+    if isinstance(md_res, BaseException):
+        raise md_res
+    if isinstance(prof_res, BaseException):
+        raise prof_res
+    md = md_res
+    profile, pmsg = prof_res
+    if profile:
+        return md, profile, pmsg, None
+
+    if fallback_style_args:
+        try:
+            q = await resolve_honor_style_query(ctx, md, fallback_style_args, allow_default_current=False)
+        except ReplyException:
+            q = None
+        if q is not None:
+            cq = await _render_style_query_cq(ctx, md, q)
+            return md, None, pmsg, f"未获取到当前账号的抓包数据，已为你展示对应的公开称号样式：\n{cq}"
+
+    err = (pmsg or "未获取到当前账号的抓包数据").strip()
+    raise ReplyException(f"{err}\n发送“/称号样式 活动简称 / 角色名 / 团体名”可免抓包直接查看公开称号样式")
+
+
 def _is_help_arg(args: str) -> bool:
     low = args.strip().lower()
     return low in ("help", "帮助", "?", "？", "-h")
@@ -2947,7 +3062,6 @@ async def _handle_event_honor_query(ctx: SekaiHandlerContext, raw_args: str):
     if _is_help_arg(raw_args):
         return await ctx.asend_fold_msg_adaptive(HONOR_WALL_HELP_TEXT, need_reply=True)
 
-    md = await get_honor_md_index(ctx)
     opts, rem = _extract_common_list_flags(raw_args)
 
     wl_only = False
@@ -2981,13 +3095,14 @@ async def _handle_event_honor_query(ctx: SekaiHandlerContext, raw_args: str):
 
     # 若携带了明确的活动标识（如 /活动称号 knd1 或 /活动称号 26），直接走公开样式查询。
     if rem:
+        md = await get_honor_md_index(ctx)
         style_q = await resolve_honor_style_query(ctx, md, raw_args, allow_default_current=False)
         if style_q is not None and style_q.kind == "event":
             cq = await _render_style_query_cq(ctx, md, style_q)
             return await ctx.asend_reply_msg(cq)
         raise ReplyException(f"无法识别活动称号参数“{rem}”，发送“/活动称号 help”查看可用参数")
 
-    prof, pmsg, fallback_msg = await _get_personal_profile_or_style_fallback(ctx, md)
+    md, prof, pmsg, fallback_msg = await _prepare_personal_profile_and_md(ctx)
     if fallback_msg:
         return await ctx.asend_reply_msg(fallback_msg)
 
@@ -3011,7 +3126,6 @@ async def _handle_bonds_honor_query(ctx: SekaiHandlerContext, raw_args: str):
     if _is_help_arg(raw_args):
         return await ctx.asend_fold_msg_adaptive(HONOR_WALL_HELP_TEXT, need_reply=True)
 
-    md = await get_honor_md_index(ctx)
     opts, rem = _extract_common_list_flags(raw_args)
 
     rem_tokens = []
@@ -3025,6 +3139,7 @@ async def _handle_bonds_honor_query(ctx: SekaiHandlerContext, raw_args: str):
     # 传入双角色时直接展示公开羁绊样式。
     pair = _try_parse_two_characters(rem) if rem else None
     if pair is not None:
+        md = await get_honor_md_index(ctx)
         q = HonorStyleQuery("bonds", pair, is_main=opts["is_main"])
         cq = await _render_style_query_cq(ctx, md, q)
         return await ctx.asend_reply_msg(cq)
@@ -3036,9 +3151,8 @@ async def _handle_bonds_honor_query(ctx: SekaiHandlerContext, raw_args: str):
             raise ReplyException(f"无法识别角色名称“{rem}”，发送“/羁绊称号 help”查看用法")
 
     fallback_args = f"{rem} {'小' if not opts['is_main'] else ''}".strip() if filter_cid else None
-    prof, pmsg, fallback_msg = await _get_personal_profile_or_style_fallback(
+    md, prof, pmsg, fallback_msg = await _prepare_personal_profile_and_md(
         ctx,
-        md,
         fallback_style_args=fallback_args,
     )
     if fallback_msg:
@@ -3062,7 +3176,6 @@ async def _handle_character_honor_query(ctx: SekaiHandlerContext, raw_args: str)
     if _is_help_arg(raw_args):
         return await ctx.asend_fold_msg_adaptive(HONOR_WALL_HELP_TEXT, need_reply=True)
 
-    md = await get_honor_md_index(ctx)
     is_main, rem = _extract_size_flag(raw_args)
     rem = rem.strip()
 
@@ -3070,12 +3183,13 @@ async def _handle_character_honor_query(ctx: SekaiHandlerContext, raw_args: str)
     if rem:
         cid = get_cid_by_nickname(rem)
         if cid:
+            md = await get_honor_md_index(ctx)
             q = HonorStyleQuery("character", cid, is_main=is_main)
             cq = await _render_style_query_cq(ctx, md, q)
             return await ctx.asend_reply_msg(cq)
         raise ReplyException(f"无法识别角色名称“{rem}”，发送“/角色称号”查看个人持有或发送“/称号样式 角色名”查看样式")
 
-    prof, pmsg, fallback_msg = await _get_personal_profile_or_style_fallback(ctx, md)
+    md, prof, pmsg, fallback_msg = await _prepare_personal_profile_and_md(ctx)
     if fallback_msg:
         return await ctx.asend_reply_msg(fallback_msg)
 
@@ -3087,12 +3201,11 @@ async def _handle_achievement_honor_query(ctx: SekaiHandlerContext, raw_args: st
     if _is_help_arg(raw_args):
         return await ctx.asend_fold_msg_adaptive(HONOR_WALL_HELP_TEXT, need_reply=True)
 
-    md = await get_honor_md_index(ctx)
     opts, rem = _extract_common_list_flags(raw_args)
     if rem:
         raise ReplyException(f"不支持的参数“{rem}”，可发送“/成就称号”或“/成就称号 全部”")
 
-    prof, pmsg, fallback_msg = await _get_personal_profile_or_style_fallback(ctx, md)
+    md, prof, pmsg, fallback_msg = await _prepare_personal_profile_and_md(ctx)
     if fallback_msg:
         return await ctx.asend_reply_msg(fallback_msg)
 
@@ -3111,18 +3224,18 @@ async def _handle_birthday_honor_query(ctx: SekaiHandlerContext, raw_args: str):
     if _is_help_arg(raw_args):
         return await ctx.asend_fold_msg_adaptive(HONOR_WALL_HELP_TEXT, need_reply=True)
 
-    md = await get_honor_md_index(ctx)
     is_main, rem = _extract_size_flag(raw_args)
     rem = rem.strip()
     if rem:
         cid = get_cid_by_nickname(rem)
         if cid:
+            md = await get_honor_md_index(ctx)
             q = HonorStyleQuery("character", cid, is_main=is_main)
             cq = await _render_style_query_cq(ctx, md, q)
             return await ctx.asend_reply_msg(cq)
         raise ReplyException(f"不支持的参数“{rem}”，可发送“/生日称号”或“/称号样式 角色名”")
 
-    prof, pmsg, fallback_msg = await _get_personal_profile_or_style_fallback(ctx, md)
+    md, prof, pmsg, fallback_msg = await _prepare_personal_profile_and_md(ctx)
     if fallback_msg:
         return await ctx.asend_reply_msg(fallback_msg)
 
@@ -3237,8 +3350,7 @@ async def _(ctx: SekaiHandlerContext):
             return await ctx.asend_reply_msg(cq)
         raise ReplyException(f"未识别参数“{args}”，发送“/称号 help”查看可用指令与参数")
 
-    md = await get_honor_md_index(ctx)
-    prof, pmsg, fallback_msg = await _get_personal_profile_or_style_fallback(ctx, md)
+    md, prof, pmsg, fallback_msg = await _prepare_personal_profile_and_md(ctx)
     if fallback_msg:
         return await ctx.asend_reply_msg(fallback_msg)
 
