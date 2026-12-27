@@ -1036,6 +1036,8 @@ class RegionMasterDataCollection:
         self.character_mission_v2_parameter_groups                          = RegionMasterDataWrapper(region, "characterMissionV2ParameterGroups")
         self.world_bloom_chapter_ranking_reward_ranges                      = RegionMasterDataWrapper(region, "worldBloomChapterRankingRewardRanges")
         self.support_honor_groups                                           = RegionMasterDataWrapper(region, "supportHonorGroups")
+        self.honor_backgrounds                                              = RegionMasterDataWrapper(region, "honorBackgrounds")
+        self.honor_words                                                    = RegionMasterDataWrapper(region, "honorWords")
 
     async def get(self, name: str):
         wrapper = RegionMasterDataWrapper(self._region, name)
@@ -1332,8 +1334,8 @@ class RegionRipAssetManger:
         parts = current.split('/')
         if len(parts) == 4 and parts[0] == 'gacha' and parts[2] == 'screen':
             variants.append('/'.join(parts[:3] + ['texture', parts[-1]]))
-        # 更新器对羁绊牌与 MySekai 缩略图等资源采用同名子目录导出（{stem}/{stem}.png）。
-        nested_stem_prefixes = ('bonds_honor/word/', 'bonds_honor/character/', 'mysekai/thumbnail/')
+        # 更新器对羁绊牌、角色称号字样与 MySekai 缩略图等资源采用同名子目录导出（{stem}/{stem}.png）。
+        nested_stem_prefixes = ('bonds_honor/word/', 'bonds_honor/character/', 'honor_word/', 'mysekai/thumbnail/')
         if current.endswith('.png') and current.startswith(nested_stem_prefixes) and len(parts) >= 2:
             stem = Path(parts[-1]).stem
             if parts[-2] != stem:

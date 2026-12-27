@@ -173,7 +173,7 @@ _HONOR_MD_CACHE: Dict[str, Tuple[Tuple[int, ...], dict]] = {}
 
 # 样式目录成品图磁盘缓存目录与版本号；样式排版变更时递增版本号即可使旧缓存自然失效。
 HONOR_STYLE_CACHE_DIR = Path(SEKAI_DATA_DIR) / "honor_style_cache"
-HONOR_STYLE_CACHE_VERSION = "v2"
+HONOR_STYLE_CACHE_VERSION = "v4"
 HONOR_STYLE_CACHE_MAX_FILES = 200
 HONOR_STYLE_CACHE_PRUNE_MIN_AGE_SECS = 600
 
@@ -287,6 +287,29 @@ def _format_rank_range(from_rank: int, to_rank: int, compact: bool = False) -> s
     if from_rank == to_rank:
         return f"第 {from_rank} 名"
     return f"{from_rank:,}–{to_rank:,} 名" if compact else f"第 {from_rank:,}–{to_rank:,} 名"
+
+
+def _format_level_rank_range(
+    levels: Optional[List[dict]],
+    prefix: str,
+    default: str,
+    *,
+    open_ended: bool = False,
+) -> str:
+    """从称号各阶描述中提取起止等级区间，避免与主数据实装上限脱节。"""
+    ranks: List[int] = []
+    for lv in levels or []:
+        nums = re.findall(r"\d+", str(lv.get("description") or ""))
+        if nums:
+            ranks.append(int(nums[-1]))
+    if not ranks:
+        return default
+    lo, hi = min(ranks), max(ranks)
+    if open_ended:
+        return f"{prefix}{lo} 以上"
+    if lo == hi:
+        return f"{prefix}{lo}"
+    return f"{prefix}{lo}–{hi}"
 
 
 # ================================ MasterData 索引构建与缓存 ================================ #
@@ -562,6 +585,17 @@ async def get_honor_md_index(ctx: SekaiHandlerContext) -> dict:
                     "cid": row.get("gameCharacterId"),
                 }
 
+    # 按称号组记录归属活动，用于兜底未直接出现在奖励表中的同组排名词条。
+    group_to_event: Dict[int, dict] = {}
+    for hid, link in honor_to_event.items():
+        h_obj = honors.get(hid)
+        if h_obj and h_obj["groupId"] not in group_to_event:
+            group_to_event[h_obj["groupId"]] = {
+                "eventId": link["eventId"],
+                "kind": link["kind"],
+                "cid": link["cid"],
+            }
+
     bwords_by_group: Dict[int, List[dict]] = {}
     for w in bwords_list:
         bwords_by_group.setdefault(w["bondsGroupId"], []).append(w)
@@ -597,6 +631,7 @@ async def get_honor_md_index(ctx: SekaiHandlerContext) -> dict:
         "wl_unit_to_event": wl_unit_to_event,
         "wl_finale_by_turn": wl_finale_by_turn,
         "honor_to_event": honor_to_event,
+        "group_to_event": group_to_event,
         "support_honor_groups": support_honor_groups,
     }
     _HONOR_MD_CACHE[ctx.region] = (table_key, index)
@@ -860,6 +895,7 @@ def collect_event_rank_honors(prof: dict, md: dict) -> Tuple[List[dict], Counter
     """从玩家抓包数据中提取全部活动排名称号（含常规活动、World Link 与国服心愿榜）。"""
     honors_md, groups_md, events_md = md["honors"], md["groups"], md["events"]
     event_meta, honor_to_event = md["event_meta"], md["honor_to_event"]
+    group_to_event = md.get("group_to_event", {})
     records = []
     tier_counter: Counter = Counter()
 
@@ -900,17 +936,35 @@ def collect_event_rank_honors(prof: dict, md: dict) -> Tuple[List[dict], Counter
             if not (m or "top" in asset.lower()):
                 continue
             tier_num = int(m.group(1)) if m else 999999
-            if "season_ranking" in bg:
+            g_link = group_to_event.get(h["groupId"])
+            if g_link and g_link["eventId"] in events_md:
+                eid = g_link["eventId"]
+                ev = events_md[eid]
+                em = event_meta[eid]
+                if g_link["kind"] == "wl_chapter" and g_link["cid"]:
+                    turn = em["wl_turn"] or 1
+                    short = f"WL{turn} {_cap_first_nick(g_link['cid'])}"
+                    tag_kind = f"wl{min(turn, 3)}"
+                    wl_turn = turn
+                    is_finale = False
+                else:
+                    short = em["short"]
+                    tag_kind = em["tag_kind"]
+                    wl_turn = em["wl_turn"]
+                    is_finale = em["is_finale"]
+                display_title = ev["name"]
+            elif "season_ranking" in bg:
                 m_idx = re.search(r"season_ranking(\d+)", bg)
                 idx = m_idx.group(1) if m_idx else "1"
                 short = f"心愿榜{idx}期"
                 tag_kind = "season"
                 display_title = g.get("name") or h.get("name")
+                eid, wl_turn, is_finale = None, None, False
             else:
                 short = ""
                 tag_kind = "ban"
                 display_title = g.get("name") or h.get("name")
-            eid, wl_turn, is_finale = None, None, False
+                eid, wl_turn, is_finale = None, None, False
 
         records.append({
             "honorId": hid,
@@ -1462,8 +1516,8 @@ async def compose_bonds_honors_images(
         else f"已解锁 {meta['unique_pairs']} 组"
     )
     stat_items = [
-        ("花牌（55 级以上）", f"{high_cnt} 组", HONOR_ACCENT_GOLD if high_cnt else HONOR_INK_ZERO),
-        ("羽牌（30–50 级）", f"{rc['middle']} 组", HONOR_ACCENT_BLUE if rc["middle"] else HONOR_INK_ZERO),
+        ("花牌（80 级以上）", f"{high_cnt} 组", HONOR_ACCENT_GOLD if high_cnt else HONOR_INK_ZERO),
+        ("羽牌（30–75 级）", f"{rc['middle']} 组", HONOR_ACCENT_BLUE if rc["middle"] else HONOR_INK_ZERO),
         ("普通（5–25 级）", f"{rc['low']} 组", HONOR_ACCENT_BRONZE if rc["low"] else HONOR_INK_ZERO),
         ("最高羁绊组合", top_desc, HONOR_ACCENT_PURPLE),
     ]
@@ -1917,22 +1971,18 @@ async def compose_event_style_catalog_image(
             gid = honors_md[ranking_items[0]["honorId"]]["groupId"]
             is_cn_echo = ctx.region == "cn" and md["groups"].get(gid, {}).get("honorType") == "sekai_echo"
             for h in sorted([x for x in honors_md.values() if x["groupId"] == gid and x["id"] not in seen_hids], key=lambda x: x["id"]):
-                if "TOP100000" in h.get("name", "").upper():
-                    ranking_items.append({
-                        "honorId": h["id"],
-                        "level": 1,
-                        "name": h.get("name", ""),
-                        "rarity": h.get("honorRarity") or "low",
-                        "rank_desc": "50,001–100,000 名" if not is_main else "第 50,001–100,000 名",
-                    })
-                else:
-                    extra_items.append({
-                        "honorId": h["id"],
-                        "level": 1,
-                        "name": h.get("name", ""),
-                        "rarity": h.get("honorRarity") or "low",
-                        "rank_desc": HONOR_RARITY_LABEL.get(h.get("honorRarity") or "low", "普通"),
-                    })
+                nm = h.get("name", "")
+                asset = h.get("assetbundleName") or ""
+                # 国服部分活动在 honors 中保留了日服模板的 TOP70000/TOP100000 词条，但实际排名奖励表未发放，不计入样式档位。
+                if re.fullmatch(r"TOP\s*\d+", nm.strip(), re.I) or asset.startswith("honor_top_"):
+                    continue
+                extra_items.append({
+                    "honorId": h["id"],
+                    "level": 1,
+                    "name": nm,
+                    "rarity": h.get("honorRarity") or "low",
+                    "rank_desc": HONOR_RARITY_LABEL.get(h.get("honorRarity") or "low", "普通"),
+                })
 
         footer_txt = (
             "发送“/称号样式 活动ID或简称”切换其他活动，也支持查询角色、团体与羁绊组合样式"
@@ -2064,19 +2114,31 @@ async def compose_bonds_style_catalog_image(
     custom_words = sorted([w for w in words if "_default_" not in (w.get("assetbundleName") or "")], key=lambda w: w["id"])
     showcase_word = custom_words[-1] if custom_words else (default_words[0] if default_words else {"id": 0, "name": ""})
 
-    rarity_lv_desc = {
+    rarity_lv_fallback = {
         "low": ("普通", "Lv.5–25", 5),
-        "middle": ("羽牌", "Lv.30–50", 5),
-        "high": ("花牌", "Lv.55–75", 5),
-        "highest": ("星牌", "Lv.80 以上", 5),
+        "middle": ("羽牌", "Lv.30–75", 5),
+        "high": ("花牌", "Lv.80 以上", 5),
+        "highest": ("星牌", "Lv.130 以上", 5),
     }
-    tier_specs = [(bh, *rarity_lv_desc.get(bh["honorRarity"], ("普通", "", 1))) for bh in pair_honors]
+    tier_specs = []
+    for idx, bh in enumerate(pair_honors):
+        r_key = bh.get("honorRarity", "low")
+        r_label, default_range, slv = rarity_lv_fallback.get(r_key, ("普通", "", 1))
+        lv_range = _format_level_rank_range(
+            bh.get("levels"),
+            "Lv.",
+            default_range,
+            open_ended=(idx == len(pair_honors) - 1),
+        )
+        tier_specs.append((bh, r_label, lv_range, slv))
 
     word_base_bh = pair_honors[min(1, len(pair_honors) - 1)]
     word_specs = []
     word_unlock_desc = {1: "羁绊 Lv.5 解锁", 2: "羁绊 Lv.26 解锁", 3: "羁绊 Lv.46 解锁"}
     for idx, w in enumerate(custom_words, 1):
-        word_specs.append((w, word_unlock_desc.get(idx, "专属文案"), "normal"))
+        nums = re.findall(r"\d+", str(w.get("description") or ""))
+        unlock_txt = f"羁绊 Lv.{nums[-1]} 解锁" if nums else word_unlock_desc.get(idx, "专属文案")
+        word_specs.append((w, unlock_txt, "normal"))
     for idx, w in enumerate(default_words):
         word_specs.append((w, "默认文案（正向）" if idx == 0 else "默认文案（反向）", "reverse" if idx == 1 else "normal"))
 
@@ -2223,9 +2285,41 @@ async def compose_character_style_catalog_image(
                 bday_memorials.append((g, h))
     bday_memorials.sort(key=lambda x: x[1]["id"])
 
+    # 仅在当前区服角色星牌已扩展至 11 阶（CR 180）以上时查询新样式底图与字样表，避免未实装区服多余请求。
+    has_cr180 = any(len(h.get("levels", [])) >= 11 for h in char_honors)
+    style2_bg = None
+    style2_word = None
+    if has_cr180:
+        bgs_wrapper = getattr(ctx.md, "honor_backgrounds", None)
+        words_wrapper = getattr(ctx.md, "honor_words", None)
+        bgs_list, words_list = await asyncio.gather(
+            _safe_get_optional_md(bgs_wrapper) if bgs_wrapper is not None else _get_empty_optional_md(),
+            _safe_get_optional_md(words_wrapper) if words_wrapper is not None else _get_empty_optional_md(),
+        )
+        c_bgs = sorted([r for r in bgs_list if r.get("honorGroupId") == cid and r.get("seq", 0) >= 2], key=lambda r: r.get("seq", 0))
+        c_words = sorted([r for r in words_list if r.get("honorGroupId") == cid and r.get("seq", 0) >= 2], key=lambda r: r.get("seq", 0))
+        if c_bgs and c_words:
+            style2_bg = c_bgs[-1]
+            style2_word = c_words[-1]
+
     specs: List[Tuple[Tuple[str, Any], dict]] = []
     for h in char_honors:
         specs.append((("char", h), {"honorId": h["id"], "honorLevel": min(5, len(h.get("levels", [])) or 1), "profileHonorType": "normal"}))
+    if style2_bg is not None and style2_word is not None:
+        for h in char_honors:
+            lvs_cnt = len(h.get("levels", [])) or 1
+            # 星牌以 11+ 阶（CR 180 以上）展示带金色勋章形态，其余三档展示 CR 180 解锁切换后的新立绘与字样。
+            s2_lv = min(15, lvs_cnt) if lvs_cnt >= 11 else min(5, lvs_cnt)
+            specs.append((
+                ("char_s2", h),
+                {
+                    "honorId": h["id"],
+                    "honorLevel": s2_lv,
+                    "profileHonorType": "normal",
+                    "honorBackgroundId": style2_bg["id"],
+                    "honorWordId": style2_word["id"],
+                },
+            ))
     for idx, (_g, ghs) in enumerate(support_series):
         for h in ghs:
             specs.append((("support", (idx, h)), {"honorId": h["id"], "honorLevel": len(h.get("levels", [])) or 1, "profileHonorType": "normal"}))
@@ -2238,6 +2332,7 @@ async def compose_character_style_catalog_image(
     rendered_all = await _batch_compose_honors(ctx, specs, is_main=is_main)
 
     char_rendered = [(h, im) for (tag, h), im in rendered_all if tag == "char"]
+    char_s2_rendered = [(h, im) for (tag, h), im in rendered_all if tag == "char_s2"]
     support_map: Dict[int, List[Tuple[dict, Image.Image]]] = {}
     for (tag, payload), im in rendered_all:
         if tag == "support":
@@ -2255,7 +2350,7 @@ async def compose_character_style_catalog_image(
     mem_rendered = [(payload[0], payload[1], im) for (tag, payload), im in rendered_all if tag == "mem"]
 
     icon = get_chara_icon_by_chara_id(cid).convert("RGBA")
-    cr_range_desc = {"low": "CR 5–28", "middle": "CR 30–58", "high": "CR 60–88", "highest": "CR 90 以上"}
+    cr_range_fallback = {"low": "CR 5–25", "middle": "CR 30–75", "high": "CR 80–125", "highest": "CR 130 以上"}
     unit_short = HONOR_UNIT_SHORT.get(CID_UNIT_MAP.get(cid), "对应团体")
     size_suffix = "" if is_main else "（小款式）"
 
@@ -2269,7 +2364,7 @@ async def compose_character_style_catalog_image(
                         _otext(f"{full_name} 称号样式{size_suffix}", 24, True, HONOR_INK_PRIMARY)
                     parts = [
                         "大款式" if is_main else "小款式",
-                        f"粉丝称号 {len(char_honors)} 档",
+                        f"粉丝称号 {len(char_honors)} 档（含 CR 180 新样式）" if char_s2_rendered else f"粉丝称号 {len(char_honors)} 档",
                     ]
                     if support_rendered:
                         parts.append(f"国服限定应援 {len(support_rendered)} 组")
@@ -2279,15 +2374,45 @@ async def compose_character_style_catalog_image(
 
             if char_rendered:
                 with VSplit().set_w(HONOR_PANEL_W).set_padding(20).set_sep(16).set_bg(roundrect_bg()).set_item_align("l"):
-                    _draw_section_header("角色粉丝称号", f"按角色等级解锁进阶  共 {len(char_rendered)} 档")
-                    row_data = [
-                        (im, HONOR_RARITY_LABEL[h.get("honorRarity", "low")], cr_range_desc.get(h.get("honorRarity", "low"), ""))
-                        for h, im in char_rendered
-                    ]
+                    sec_right = (
+                        f"按角色等级解锁进阶  共 {len(char_rendered)} 档  CR 180 解锁新样式与勋章"
+                        if char_s2_rendered
+                        else f"按角色等级解锁进阶  共 {len(char_rendered)} 档"
+                    )
+                    _draw_section_header("角色粉丝称号", sec_right)
+                    row_data = []
+                    for h, im in char_rendered:
+                        r_key = h.get("honorRarity", "low")
+                        lvs = h.get("levels") or []
+                        if char_s2_rendered and r_key == "highest" and len(lvs) >= 11:
+                            cr_desc = _format_level_rank_range(lvs[:10], "CR ", "CR 130–175", open_ended=False)
+                        else:
+                            cr_desc = _format_level_rank_range(
+                                lvs,
+                                "CR ",
+                                cr_range_fallback.get(r_key, ""),
+                                open_ended=(r_key == "highest"),
+                            )
+                        row_data.append((im, HONOR_RARITY_LABEL[r_key], cr_desc))
                     if is_main:
                         _draw_tier4_row(row_data)
                     else:
                         _draw_sub4_row(row_data)
+
+                    if char_s2_rendered:
+                        s2_row_data = []
+                        for h, im in char_s2_rendered:
+                            r_key = h.get("honorRarity", "low")
+                            lvs = h.get("levels") or []
+                            if r_key == "highest" and len(lvs) >= 11:
+                                s2_desc = _format_level_rank_range(lvs[10:], "CR ", "CR 180 以上", open_ended=True)
+                            else:
+                                s2_desc = "CR 180 可切换"
+                            s2_row_data.append((im, f"{HONOR_RARITY_LABEL[r_key]}（推し）", s2_desc))
+                        if is_main:
+                            _draw_tier4_row(s2_row_data)
+                        else:
+                            _draw_sub4_row(s2_row_data)
 
             for g, pairs in support_rendered:
                 with VSplit().set_w(HONOR_PANEL_W).set_padding(20).set_sep(16).set_bg(roundrect_bg()).set_item_align("l"):

@@ -50,6 +50,129 @@ async def _load_bond_chara_sd_image(ctx: SekaiHandlerContext, cuid: int) -> Imag
             continue
     return await ctx.rip.img(asset_path)
 
+
+async def _safe_get_optional_md_rows(wrapper: RegionMasterDataWrapper) -> list[dict]:
+    """读取仅部分区服实装的可选主数据表，缺失或失败时返回空列表。"""
+    try:
+        rows = await wrapper.get()
+        return rows if isinstance(rows, list) else []
+    except Exception:
+        return []
+
+
+async def _load_honor_medal_image(ctx: SekaiHandlerContext, medal_tier: int) -> Image.Image | None:
+    """加载角色称号 10 阶进位金色勋章，优先读本地静态图，缺失时回退解包资源。"""
+    tier = max(1, int(medal_tier))
+    candidates = [tier] if tier == 1 else [tier, 1]
+    for idx in candidates:
+        try:
+            return ctx.static_imgs.get(f"honor/icon_degree_medal{idx}.png")
+        except Exception:
+            pass
+        img = await ctx.rip.img(
+            f"honor_medal/medal/icon_degree_medal{idx}.png",
+            allow_error=True,
+            default=None,
+            timeout=3,
+            cache_missing_secs=300,
+        )
+        if img is not None:
+            return img
+    return None
+
+
+async def _resolve_character_custom_layers(
+    ctx: SekaiHandlerContext,
+    group_id: int,
+    rarity_idx: int,
+    hlv: int,
+    is_main: bool,
+    bg_id: int | None,
+    word_id: int | None,
+) -> tuple[Image.Image | None, Image.Image | None]:
+    """解析角色称号的自定义底图与字样（如日服 CR 180「推し」样式）。
+
+    仅在底图与（主款式所需）字样均成功加载时返回自定义图层，任一缺失返回 (None, None)，
+    确保调用方完整回退旧版内置文字底图，不会出现无字空牌或文字重叠。
+    """
+    bgs_wrapper = getattr(ctx.md, "honor_backgrounds", None)
+    words_wrapper = getattr(ctx.md, "honor_words", None)
+    if bgs_wrapper is None:
+        return None, None
+
+    bgs = await _safe_get_optional_md_rows(bgs_wrapper)
+    group_bgs = sorted(
+        [r for r in bgs if r.get("honorGroupId") == group_id],
+        key=lambda r: (r.get("seq", 0), r.get("id", 0)),
+    )
+    if not group_bgs:
+        return None, None
+
+    words = await _safe_get_optional_md_rows(words_wrapper) if (is_main and words_wrapper is not None) else []
+    group_words = sorted(
+        [r for r in words if r.get("honorGroupId") == group_id],
+        key=lambda r: (r.get("seq", 0), r.get("id", 0)),
+    )
+
+    bg_row = None
+    word_row = None
+    if bg_id:
+        bg_row = next((r for r in bgs if r.get("id") == bg_id), None)
+    if is_main and word_id:
+        word_row = next((r for r in words if r.get("id") == word_id), None)
+
+    if bg_row is None:
+        if word_row is not None:
+            target_seq = word_row.get("seq", 1)
+            bg_row = next((r for r in group_bgs if r.get("seq") == target_seq), group_bgs[0])
+        elif hlv >= 11:
+            # 未显式指定样式且达到 11 阶（CR 180）时，优先采用高序号新样式（style_02）。
+            high_bgs = [r for r in group_bgs if r.get("seq", 0) >= 2]
+            if not high_bgs:
+                return None, None
+            bg_row = high_bgs[-1]
+        else:
+            return None, None
+
+    if is_main and word_row is None:
+        if not group_words:
+            return None, None
+        target_seq = bg_row.get("seq", 1)
+        word_row = next((r for r in group_words if r.get("seq") == target_seq), group_words[0])
+
+    ms = "main" if is_main else "sub"
+    bg_ab = bg_row.get("assetbundleName")
+    if not bg_ab:
+        return None, None
+    bg_img = await ctx.rip.img(
+        f"honor_background/{bg_ab}/degree_{ms}.png",
+        allow_error=True,
+        default=None,
+        timeout=3,
+        cache_missing_secs=300,
+    )
+    if bg_img is None:
+        return None, None
+
+    if not is_main:
+        return bg_img.copy(), None
+
+    word_ab = word_row.get("assetbundleName") if word_row else None
+    if not word_ab:
+        return None, None
+    word_img = await ctx.rip.img(
+        f"honor_word/{word_ab}_{rarity_idx:02d}.png",
+        allow_error=True,
+        default=None,
+        timeout=3,
+        cache_missing_secs=300,
+    )
+    if word_img is None:
+        return None, None
+
+    return bg_img.copy(), word_img
+
+
 async def compose_full_honor_image(
     ctx: SekaiHandlerContext,
     profile_honor: Dict,
@@ -71,7 +194,7 @@ async def compose_full_honor_image(
     hid = profile_honor['honorId']
     htype = profile_honor.get('profileHonorType', 'normal')
     hwid = profile_honor.get('bondsHonorWordId', 0)
-    hlv = profile_honor.get('honorLevel', 0)
+    hlv = int(profile_honor.get('honorLevel') or 0)
     ms = "main" if is_main else "sub"
 
     async def add_frame(img: Image.Image, rarity: str, frame_name: str=None, level: int=None):
@@ -102,7 +225,10 @@ async def compose_full_honor_image(
                 img.paste(icon, (int(w / 2 - sz * level / 2 + i * sz), h - sz), icon)
 
     def add_lv_star(img: Image.Image, lv):
-        if lv > 10: lv = lv - 10
+        if lv <= 0:
+            return
+        # 每满 10 阶由左上角金色勋章进位，左下角 5 槽菱形按 1–10 阶循环绘制。
+        lv = ((lv - 1) % 10) + 1
         lv_img = ctx.static_imgs.get('honor/icon_degreeLv.png')
         lv6_img = ctx.static_imgs.get('honor/icon_degreeLv6.png')
         for i in range(0, min(lv, 5)):
@@ -150,8 +276,27 @@ async def compose_full_honor_image(
         gtype = group['honorType']
         gname = group['name']
         frame_name = group.get('frameName', None)
-        
-        if gtype == 'rank_match':
+        rarity_idx = {'low': 1, 'middle': 2, 'high': 3, 'highest': 4}.get(rarity, 1)
+
+        custom_bg_id = profile_honor.get('honorBackgroundId') or None
+        custom_word_id = profile_honor.get('honorWordId') or None
+        custom_img = None
+        custom_word_img = None
+        if gtype == 'character' and (custom_bg_id or custom_word_id or hlv >= 11):
+            custom_img, custom_word_img = await _resolve_character_custom_layers(
+                ctx,
+                group_id,
+                rarity_idx,
+                hlv,
+                is_main,
+                custom_bg_id,
+                custom_word_id,
+            )
+
+        if custom_img is not None:
+            img = custom_img
+            rank_img = None
+        elif gtype == 'rank_match':
             img = (await ctx.rip.img(f"rank_live/honor/{bg_asset_name or asset_name}_rip/degree_{ms}.png")).copy()
             rank_img = await ctx.rip.img(
                 f"rank_live/honor/{asset_name}_rip/{ms}.png",
@@ -175,6 +320,9 @@ async def compose_full_honor_image(
             else:
                 rank_img = None
 
+        if custom_word_img is not None:
+            img.alpha_composite(custom_word_img, (0, 0))
+
         await add_frame(img, rarity, frame_name, hlv)
         if rank_img:
             if gtype == 'rank_match':   # 排位
@@ -190,6 +338,15 @@ async def compose_full_honor_image(
                 img.paste(scroll_img, (215, 3) if is_main else (37, 3), scroll_img)
             add_fcap_lv(img, profile)
         elif gtype == 'character' or gtype == 'achievement':
+            # 日服角色称号达到 11 阶（CR 180）起在左上角叠加金色勋章标识每满 10 阶进位。
+            if hlv >= 11 and (group.get('isMedalDisplayed') or gtype == 'character'):
+                medal_img = await _load_honor_medal_image(ctx, (hlv - 1) // 10)
+                if medal_img is not None:
+                    if is_main:
+                        img.alpha_composite(medal_img, (0, 0))
+                    else:
+                        medal_sub = medal_img.resize((48, 54), Image.Resampling.LANCZOS)
+                        img.alpha_composite(medal_sub, (4, 0))
             add_lv_star(img, hlv)
         return img
     
