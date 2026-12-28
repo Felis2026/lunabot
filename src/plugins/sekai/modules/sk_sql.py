@@ -1,19 +1,29 @@
-from ...utils import *
-from ..common import *
-import aiosqlite
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import datetime
 import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import tempfile
+from typing import Dict, List, Optional
+import zipfile
 
 from src.services.event_tracker.final_cutoff import (
     FinalCutoffSample,
     get_stable_final_cutoff_sample,
 )
-
-RANKING_NAME_LEN_LIMIT = 32
-
-DB_PATH = SEKAI_DATA_DIR + "/db/sk_{region}/{event_id}_ranking.db"
-
-_conns: Dict[str, aiosqlite.Connection] = {}
-_created_table_keys: Dict[str, bool] = {}
+from src.services.event_tracker.sql import (
+    DB_PATH,
+    RANKING_NAME_LEN_LIMIT,
+    Ranking,
+    open_existing_db,
+    ranking_db_lock,
+    ranking_db_path,
+)
+from ...utils import get_exc_desc, run_in_pool
+from ..common import logger
 
 
 @dataclass(frozen=True)
@@ -32,221 +42,302 @@ class ArchiveResult:
     error: Optional[str] = None
 
 
-async def get_conn(region, event_id, create) -> Optional[aiosqlite.Connection]:
-    path = DB_PATH.format(region=region, event_id=event_id)
-    create_parent_folder(path)
-    if not create and not os.path.exists(path):
-        return None
-
-    global _conns
-    if _conns.get(path) is None:
-        _conns[path] = await aiosqlite.connect(path)
-        await _conns[path].execute("PRAGMA journal_mode=WAL;") 
-        logger.info(f"连接sqlite数据库 {path} 成功")
-
-    conn = _conns[path]
-    
-    cache_key = f"{region}_{event_id}"
-    
-    if not _created_table_keys.get(cache_key):
-        # 建表
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS ranking (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                uid TEXT,
-                name TEXT,
-                score INTEGER,
-                rank INTEGER,
-                ts INTEGER
-            )
-        """)
-        # 创建索引
-        await conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_ranking_rank_ts 
-            ON ranking (rank, ts)
-        """)
-        await conn.execute("""
-            CREATE INDEX IF NOT EXISTS idx_ranking_uid 
-            ON ranking (uid)
-        """)
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS ranking_observation (
-                rank INTEGER PRIMARY KEY,
-                observed_ts REAL NOT NULL
-            )
-        """)
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS final_cutoff_sample (
-                interval_seconds INTEGER NOT NULL,
-                slot INTEGER NOT NULL,
-                observed_ts REAL NOT NULL,
-                complete INTEGER NOT NULL,
-                scores_json TEXT NOT NULL,
-                PRIMARY KEY (interval_seconds, slot)
-            )
-        """)
-        await conn.commit()
-        _created_table_keys[cache_key] = True
-
-    return conn
+def _is_missing_table_error(exc: sqlite3.OperationalError) -> bool:
+    return "no such table" in str(exc).lower()
 
 
-async def archive_database(region: str, event_id: int) -> ArchiveResult:
+def _verify_ranking_zip(
+    zip_file_path: Path,
+    member_name: str,
+    expected_stats: tuple[int, Optional[int], Optional[float]],
+) -> None:
+    """复检榜线 ZIP 的 CRC、数据库完整性与记录统计，任一项不符抛出异常。"""
+    with zipfile.ZipFile(zip_file_path, "r") as archive:
+        bad_member = archive.testzip()
+        if bad_member:
+            raise RuntimeError(f"ZIP CRC校验失败: {bad_member}")
+        with tempfile.TemporaryDirectory(prefix="sekai-ranking-archive-") as temp_dir:
+            archive.extract(member_name, temp_dir)
+            extracted_path = Path(temp_dir) / member_name
+            with closing(
+                sqlite3.connect(
+                    f"{extracted_path.resolve().as_uri()}?mode=ro&immutable=1",
+                    uri=True,
+                )
+            ) as conn:
+                integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
+                stats = conn.execute(
+                    "SELECT COUNT(*), MAX(id), MAX(ts) FROM ranking"
+                ).fetchone()
+
+    if str(integrity).lower() != "ok":
+        raise RuntimeError(f"ZIP内数据库integrity_check失败: {integrity}")
+    if tuple(stats) != expected_stats:
+        raise RuntimeError(
+            f"ZIP内数据库统计不一致: expected={expected_stats} actual={stats}"
+        )
+
+
+def _fsync_directory(dir_path: Path) -> None:
+    """在支持目录同步的 POSIX 平台上刷盘目录项，保证原子替换持久化。"""
+    if not hasattr(os, "O_DIRECTORY"):
+        return
+    dir_fd = os.open(dir_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def publish_verified_ranking_zip(
+    db_path: Path,
+    zip_path: Path,
+    archive_result: ArchiveResult,
+    *,
+    unlink_source: bool = False,
+) -> None:
+    """生成并复检榜线 ZIP，全部通过后原子替换正式文件。
+
+    在 POSIX 平台下保持源文件句柄打开直至 unlink 完成，避免提前关闭同 inode FD
+    导致进程持有的 SQLite 独占锁释放。
     """
-    为压缩准备数据库：精确 checkpoint、切换 DELETE journal 并做完整性检查。
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[Path] = None
+    expected_stats = (
+        archive_result.row_count,
+        archive_result.max_id,
+        archive_result.max_ts,
+    )
+    try:
+        with db_path.open("rb") as source:
+            with tempfile.NamedTemporaryFile(
+                dir=zip_path.parent,
+                prefix=f".{zip_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp:
+                tmp_path = Path(tmp.name)
+                with zipfile.ZipFile(
+                    tmp,
+                    "w",
+                    compression=zipfile.ZIP_DEFLATED,
+                    compresslevel=9,
+                ) as zf:
+                    with zf.open(db_path.name, "w", force_zip64=True) as member:
+                        shutil.copyfileobj(source, member)
+                tmp.flush()
+                os.fsync(tmp.fileno())
 
-    任一步骤失败都会返回 success=False。调用方必须保留 DB/WAL/SHM，
-    不能继续生成正式 ZIP；这是防止末尾榜线只留在 WAL 中的关键约束。
-    """
-    path = DB_PATH.format(region=region, event_id=event_id)
-    if not os.path.exists(path):
+            _verify_ranking_zip(tmp_path, db_path.name, expected_stats)
+            tmp_path.replace(zip_path)
+            tmp_path = None
+            _fsync_directory(zip_path.parent)
+            if unlink_source and os.name == "posix":
+                db_path.unlink()
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _archive_database_sync(
+    path: Path,
+    zip_path: Optional[Path] = None,
+) -> ArchiveResult:
+    """在跨进程独占锁内执行 WAL 合并、整理、完整性检查以及可选原子打包删库。"""
+    if not path.is_file():
         return ArchiveResult(
             success=False,
-            db_path=path,
+            db_path=str(path),
             error="数据库文件不存在",
         )
-    
-    global _conns, _created_table_keys
-    if path in _conns:
-        await _conns[path].close()
-        del _conns[path]
-        cache_key = f"{region}_{event_id}"
-        if cache_key in _created_table_keys:
-            del _created_table_keys[cache_key]
 
-    journal_mode = ""
-    integrity = ""
-    row_count = 0
-    max_id = None
-    max_ts = None
-    try:
-        logger.info(f"尝试安全归档数据库 {path} ...")
-        async with aiosqlite.connect(path, timeout=10) as conn:
-            await conn.execute("PRAGMA busy_timeout = 10000;")
+    wal_path = Path(f"{path}-wal")
+    shm_path = Path(f"{path}-shm")
 
-            cursor = await conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-            checkpoint = await cursor.fetchone()
-            await cursor.close()
-            # wal_checkpoint 返回 (busy, log_frames, checkpointed_frames)。
-            if checkpoint and int(checkpoint[0]) != 0:
-                raise RuntimeError(f"WAL checkpoint仍被占用: {checkpoint}")
-
-            cursor = await conn.execute("PRAGMA journal_mode = DELETE;")
-            row = await cursor.fetchone()
-            await cursor.close()
-            journal_mode = str(row[0]).lower() if row else ""
-            if journal_mode != "delete":
-                raise RuntimeError(f"无法切换到DELETE日志模式: {row}")
-
-            cursor = await conn.execute("PRAGMA integrity_check;")
-            row = await cursor.fetchone()
-            await cursor.close()
-            integrity = str(row[0]) if row else ""
-            if integrity.lower() != "ok":
-                raise RuntimeError(f"integrity_check失败: {integrity}")
-
-            cursor = await conn.execute(
-                "SELECT COUNT(*), MAX(id), MAX(ts) FROM ranking"
+    with ranking_db_lock(path, archive=True) as locked:
+        if not locked:
+            return ArchiveResult(
+                success=False,
+                db_path=str(path),
+                error="榜线数据库正在读写，稍后重试归档",
             )
-            row_count, max_id, max_ts = await cursor.fetchone()
-            await cursor.close()
-            await conn.commit()
-    except Exception as exc:
-        wal_path = path + "-wal"
-        shm_path = path + "-shm"
-        return ArchiveResult(
-            success=False,
-            db_path=path,
-            journal_mode=journal_mode,
-            wal_exists=os.path.exists(wal_path) and os.path.getsize(wal_path) > 0,
-            shm_exists=os.path.exists(shm_path),
-            integrity=integrity,
-            row_count=int(row_count or 0),
-            max_id=max_id,
-            max_ts=max_ts,
-            error=get_exc_desc(exc),
-        )
+        if not path.is_file():
+            return ArchiveResult(
+                success=False,
+                db_path=str(path),
+                error="数据库文件不存在",
+            )
+        if zip_path is not None and zip_path.is_file():
+            return ArchiveResult(
+                success=False,
+                db_path=str(path),
+                error="目标归档ZIP已存在",
+            )
 
-    wal_path = path + "-wal"
-    shm_path = path + "-shm"
-    wal_exists = os.path.exists(wal_path) and os.path.getsize(wal_path) > 0
-    shm_exists = os.path.exists(shm_path)
-    if wal_exists or shm_exists:
-        return ArchiveResult(
-            success=False,
-            db_path=path,
-            journal_mode=journal_mode,
-            wal_exists=wal_exists,
-            shm_exists=shm_exists,
-            integrity=integrity,
-            row_count=int(row_count or 0),
-            max_id=max_id,
-            max_ts=max_ts,
-            error="checkpoint后仍残留非空WAL或SHM，可能有其他进程占用",
-        )
+        journal_mode = ""
+        integrity = ""
+        row_count = 0
+        max_id = None
+        max_ts = None
+        stage = "打开数据库"
+        try:
+            logger.info(f"尝试安全归档数据库 {path} ...")
+            with closing(open_existing_db(path, "rw", isolation_level=None)) as conn:
+                stage = "合并 WAL"
+                checkpoint = conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
+                # wal_checkpoint 返回 (busy, log_frames, checkpointed_frames)。
+                if checkpoint and int(checkpoint[0]) != 0:
+                    raise RuntimeError(f"WAL checkpoint仍被占用: {checkpoint}")
 
-    logger.info(f"数据库 {path} 安全归档检查完成。")
-    return ArchiveResult(
-        success=True,
-        db_path=path,
-        journal_mode=journal_mode,
-        wal_exists=False,
-        shm_exists=False,
-        integrity=integrity,
-        row_count=int(row_count or 0),
-        max_id=max_id,
-        max_ts=max_ts,
+                stage = "切换日志模式"
+                row = conn.execute("PRAGMA journal_mode = DELETE;").fetchone()
+                journal_mode = str(row[0]).lower() if row else ""
+                if journal_mode != "delete":
+                    raise RuntimeError(f"无法切换到DELETE日志模式: {row}")
+
+                stage = "整理数据库"
+                conn.execute("VACUUM;").close()
+
+                stage = "完整性检查"
+                row = conn.execute("PRAGMA integrity_check;").fetchone()
+                integrity = str(row[0]) if row else ""
+                if integrity.lower() != "ok":
+                    raise RuntimeError(f"integrity_check失败: {integrity}")
+
+                stage = "统计记录"
+                row_count, max_id, max_ts = conn.execute(
+                    "SELECT COUNT(*), MAX(id), MAX(ts) FROM ranking"
+                ).fetchone()
+
+                stage = "获取 SQLite 独占锁"
+                conn.execute("BEGIN EXCLUSIVE;").close()
+
+                wal_exists = wal_path.exists() and wal_path.stat().st_size > 0
+                shm_exists = shm_path.exists()
+                if wal_exists or shm_exists:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK;").close()
+                    return ArchiveResult(
+                        success=False,
+                        db_path=str(path),
+                        journal_mode=journal_mode,
+                        wal_exists=wal_exists,
+                        shm_exists=shm_exists,
+                        integrity=integrity,
+                        row_count=int(row_count or 0),
+                        max_id=max_id,
+                        max_ts=max_ts,
+                        error="checkpoint后仍残留非空WAL或SHM，可能有其他进程占用",
+                    )
+
+                result = ArchiveResult(
+                    success=True,
+                    db_path=str(path),
+                    journal_mode=journal_mode,
+                    wal_exists=False,
+                    shm_exists=False,
+                    integrity=integrity,
+                    row_count=int(row_count or 0),
+                    max_id=max_id,
+                    max_ts=max_ts,
+                )
+
+                if zip_path is not None:
+                    stage = "打包并复检ZIP"
+                    publish_verified_ranking_zip(
+                        path,
+                        zip_path,
+                        result,
+                        unlink_source=(os.name == "posix"),
+                    )
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;").close()
+        except Exception as exc:
+            wal_exists = wal_path.exists() and wal_path.stat().st_size > 0
+            shm_exists = shm_path.exists()
+            return ArchiveResult(
+                success=False,
+                db_path=str(path),
+                journal_mode=journal_mode,
+                wal_exists=wal_exists,
+                shm_exists=shm_exists,
+                integrity=integrity,
+                row_count=int(row_count or 0),
+                max_id=max_id,
+                max_ts=max_ts,
+                error=f"{stage}失败: {get_exc_desc(exc)}",
+            )
+
+        # 非 POSIX 平台需在关闭 SQLite 连接后再删除源文件，过程仍由路径锁保护。
+        if zip_path is not None and os.name != "posix" and path.exists():
+            path.unlink()
+        if zip_path is not None:
+            for auxiliary_path in (wal_path, shm_path):
+                if auxiliary_path.exists():
+                    auxiliary_path.unlink(missing_ok=True)
+            logger.info(f"已安全归档并删除榜线数据库 {path}: rows={result.row_count}")
+        else:
+            logger.info(f"数据库 {path} 安全归档检查完成。")
+        return result
+
+
+async def archive_database(
+    region: str,
+    event_id: int,
+    *,
+    zip_path: Optional[str | Path] = None,
+) -> ArchiveResult:
+    """为压缩准备数据库；传入 zip_path 时在同一独占锁内完成打包复检与删库。"""
+    target_zip = Path(zip_path) if zip_path is not None else None
+    return await run_in_pool(
+        _archive_database_sync,
+        ranking_db_path(region, event_id),
+        target_zip,
     )
 
 
-@dataclass
-class Ranking:
-    uid: str
-    name: str
-    score: int
-    rank: int
-    time: datetime
-    id: Optional[int] = None
+def _query_rows_sync(path: Path, sql: str, args=(), *, missing_table_ok: bool = True) -> list:
+    if not path.is_file():
+        return []
+    with ranking_db_lock(path):
+        if not path.is_file():
+            return []
+        with closing(open_existing_db(path, "ro")) as conn:
+            try:
+                return conn.execute(sql, args).fetchall()
+            except sqlite3.OperationalError as exc:
+                if missing_table_ok and _is_missing_table_error(exc):
+                    return []
+                raise
 
-    @classmethod
-    def from_row(cls, row):
-        return cls(
-            id=row[0],
-            uid=row[1],
-            name=row[2],
-            score=row[3],
-            rank=row[4],
-            time=datetime.fromtimestamp(row[5])
-        )
-    
-    @classmethod
-    def from_sk(cls, data: dict, time: datetime = None):
-        return cls(
-            uid=data["userId"],
-            name=data["name"],
-            score=data["score"],
-            rank=data["rank"],
-            time=time or datetime.now(),
-        )
-    
+
+async def _query_rankings(region: str, event_id: int, sql: str, args=()) -> List[Ranking]:
+    rows = await run_in_pool(_query_rows_sync, ranking_db_path(region, event_id), sql, args)
+    return [Ranking.from_row(row) for row in rows]
+
 
 def query_update_time(
-    region: str, 
+    region: str,
     event_id: int,
 ) -> Optional[datetime]:
-    """检查表更新时间"""
-    path = DB_PATH.format(region=region, event_id=event_id)
-    if not os.path.exists(path):
+    """检查表更新时间。"""
+    path = ranking_db_path(region, event_id)
+    try:
+        ts = path.stat().st_mtime
+    except FileNotFoundError:
         return None
-    ret = datetime.fromtimestamp(os.path.getmtime(path))
-    if os.path.exists(path + "-wal"):
-        ret = max(ret, datetime.fromtimestamp(os.path.getmtime(path + "-wal")))
-    return ret
+    try:
+        wal = Path(f"{path}-wal").stat()
+        if wal.st_size > 0:
+            ts = max(ts, wal.st_mtime)
+    except FileNotFoundError:
+        pass
+    return datetime.fromtimestamp(ts)
 
 
 async def query_ranking(
-    region: str, 
-    event_id: int, 
+    region: str,
+    event_id: int,
     uid: str = None,
     name: str = None,
     rank: int = None,
@@ -255,10 +346,6 @@ async def query_ranking(
     limit: int = None,
     order_by: str = None,
 ) -> List[Ranking]:
-    conn = await get_conn(region, event_id, create=False)
-    if not conn:
-        return []
-
     sql = "SELECT * FROM ranking WHERE 1=1"
     args = []
 
@@ -287,19 +374,13 @@ async def query_ranking(
         sql += f" ORDER BY {order_by}"
 
     if limit is not None:
-        sql += f" LIMIT {limit}"
+        sql += " LIMIT ?"
+        args.append(int(limit))
 
-    cursor = await conn.execute(sql, args)
-    rows = await cursor.fetchall()
-    await cursor.close()
-
-    return [Ranking.from_row(row) for row in rows]
+    return await _query_rankings(region, event_id, sql, args)
 
 
 async def query_latest_ranking(region: str, event_id: int, ranks: List[int] = None) -> List[Ranking]:
-    conn = await get_conn(region, event_id, create=False)
-    if not conn:
-        return []
     if ranks:
         placeholders = ", ".join("?" for _ in ranks)
         sql = f"""
@@ -313,20 +394,16 @@ async def query_latest_ranking(region: str, event_id: int, ranks: List[int] = No
             WHERE rn = 1
             ORDER BY rank
         """
-        cursor = await conn.execute(sql, ranks)
-        rows = await cursor.fetchall()
-        await cursor.close()
-        return [Ranking.from_row(row) for row in rows]
-    else:
-        # 对于表中的每一个rank，找到最新的一条记录
-        cursor = await conn.execute("""
-            SELECT * FROM ranking WHERE id IN (
-                SELECT MAX(id) FROM ranking GROUP BY rank
-            ) ORDER BY rank
-        """)
-        rows = await cursor.fetchall()
-        await cursor.close()
-        return [Ranking.from_row(row) for row in rows]
+        return await _query_rankings(region, event_id, sql, ranks)
+    return await _query_rankings(
+        region,
+        event_id,
+        """
+        SELECT * FROM ranking WHERE id IN (
+            SELECT MAX(id) FROM ranking GROUP BY rank
+        ) ORDER BY rank
+        """,
+    )
 
 
 async def query_ranking_observation_times(
@@ -335,21 +412,19 @@ async def query_ranking_observation_times(
     ranks: List[int],
 ) -> Dict[int, datetime]:
     """读取各档最后一次被接口成功观测到的时间；旧库无记录时返回空字典。"""
-
-    conn = await get_conn(region, event_id, create=False)
-    if not conn or not ranks:
+    if not ranks:
         return {}
     placeholders = ", ".join("?" for _ in ranks)
-    cursor = await conn.execute(
+    rows = await run_in_pool(
+        _query_rows_sync,
+        ranking_db_path(region, event_id),
         f"""
         SELECT rank, observed_ts
         FROM ranking_observation
         WHERE rank IN ({placeholders})
         """,
-        ranks,
+        list(ranks),
     )
-    rows = await cursor.fetchall()
-    await cursor.close()
     return {
         int(rank): datetime.fromtimestamp(float(observed_ts))
         for rank, observed_ts in rows
@@ -360,7 +435,6 @@ async def query_ranking_observation_times(
 
 def _final_cutoff_sample_from_row(row) -> FinalCutoffSample:
     """把榜线数据库中的确认采样行转换为共享结构。"""
-
     interval_seconds, slot, observed_ts, complete, scores_json = row
     return FinalCutoffSample(
         interval_seconds=int(interval_seconds),
@@ -381,11 +455,9 @@ async def query_stable_final_cutoff_sample(
     required_count: int,
 ) -> Optional[FinalCutoffSample]:
     """返回最近连续 N 个检查槽中已经确认一致的最后一份完整快照。"""
-
-    conn = await get_conn(region, event_id, create=False)
-    if not conn:
-        return None
-    cursor = await conn.execute(
+    rows = await run_in_pool(
+        _query_rows_sync,
+        ranking_db_path(region, event_id),
         """
         SELECT interval_seconds, slot, observed_ts, complete, scores_json
         FROM final_cutoff_sample
@@ -395,8 +467,8 @@ async def query_stable_final_cutoff_sample(
         """,
         (int(interval_seconds), int(required_count)),
     )
-    rows = await cursor.fetchall()
-    await cursor.close()
+    if not rows:
+        return None
     return get_stable_final_cutoff_sample(
         (_final_cutoff_sample_from_row(row) for row in rows),
         int(required_count),
@@ -404,16 +476,12 @@ async def query_stable_final_cutoff_sample(
 
 
 async def query_first_ranking_after(
-    region: str, 
-    event_id: int, 
+    region: str,
+    event_id: int,
     after_time: datetime,
     ranks: List[int] = None,
 ) -> List[Ranking]:
-    conn = await get_conn(region, event_id, create=False)
-    if not conn:
-        return []
     if ranks:
-        # 对于ranks中的每一个rank，找到第一条记录
         placeholders = ", ".join("?" for _ in ranks)
         sql = f"""
             SELECT * FROM (
@@ -426,34 +494,30 @@ async def query_first_ranking_after(
             WHERE rn = 1
             ORDER BY rank
         """
-        params = ranks + [after_time.timestamp()]
-        cursor = await conn.execute(sql, params)
-        rows = await cursor.fetchall()
-        await cursor.close()
-        return [Ranking.from_row(row) for row in rows]
-    else:
-        # 对于表中的每一个rank，找到第一条记录
-        cursor = await conn.execute("""
-            SELECT * FROM ranking WHERE id IN (
-                SELECT MIN(id) FROM ranking WHERE ts > ? GROUP BY rank
-            ) ORDER BY rank
-        """, (after_time.timestamp(),))
-        rows = await cursor.fetchall()
-        await cursor.close()
-        return [Ranking.from_row(row) for row in rows]
-    
+        params = list(ranks) + [after_time.timestamp()]
+        return await _query_rankings(region, event_id, sql, params)
+    return await _query_rankings(
+        region,
+        event_id,
+        """
+        SELECT * FROM ranking WHERE id IN (
+            SELECT MIN(id) FROM ranking WHERE ts > ? GROUP BY rank
+        ) ORDER BY rank
+        """,
+        (after_time.timestamp(),),
+    )
 
-async def query_ranks_with_interval(region: str, event_id: int, ranks: list[int], sample_interval_seconds: int):
-    """
-    以一定间隔采样ranks的记录
-    """
+
+async def query_ranks_with_interval(
+    region: str,
+    event_id: int,
+    ranks: list[int],
+    sample_interval_seconds: int,
+) -> List[Ranking]:
+    """以一定间隔采样 ranks 的记录。"""
     if not ranks:
-        return {}
-    conn = await get_conn(region, event_id, create=False)
-    if not conn:
-        return {}
-    
-    placeholders = ','.join('?' for _ in ranks)
+        return []
+    placeholders = ",".join("?" for _ in ranks)
     sql = f"""
         SELECT id, uid, name, score, rank, MIN(ts) as ts
         FROM ranking
@@ -461,9 +525,5 @@ async def query_ranks_with_interval(region: str, event_id: int, ranks: list[int]
         GROUP BY rank, (ts / ?)
         ORDER BY ts ASC
     """
-    
     args = list(ranks) + [sample_interval_seconds]
-    
-    async with conn.execute(sql, args) as cursor:
-        rows = await cursor.fetchall()
-        return [Ranking.from_row(row) for row in rows]
+    return await _query_rankings(region, event_id, sql, args)

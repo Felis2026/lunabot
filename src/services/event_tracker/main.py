@@ -3,7 +3,6 @@ from .master import MasterDataManager
 from .gameapi import get_gameapi_config, request_gameapi, close_session
 from .sql import (
     Ranking,
-    close_conn,
     has_final_cutoff_sample,
     insert_rankings,
     query_latest_final_cutoff_sample,
@@ -56,6 +55,7 @@ class RankingUpdatePlan:
     event_id: int
     is_high_res: bool
     final_cutoff_sample_slot: Optional[int] = None
+    record_until: Optional[datetime] = None
 
 
 def get_final_cutoff_sample_interval_seconds() -> int:
@@ -295,6 +295,7 @@ class EventTracker:
         data: dict,
         is_high_res: bool,
         final_cutoff_sample_slot: Optional[int] = None,
+        record_until: Optional[datetime] = None,
     ) -> tuple[int, int, float]:
         """
         更新总榜或WL单榜，返回 (活动id, 插入数量, 耗时)
@@ -332,38 +333,34 @@ class EventTracker:
             if is_high_res:
                 top100 = [item for item in top100 if check_ranking_in_high_res(region, item)]
                 borders = [item for item in borders if check_ranking_in_high_res(region, item)]
+                if not top100 and not borders:
+                    return (eid, 0, datetime.now().timestamp() - t)
 
-            # 和缓存进行比对并更新缓存
-            if region not in latest_rankings_cache:
-                latest_rankings_cache[region] = {}
-            if eid not in latest_rankings_cache[region]:
-                latest_rankings_cache[region][eid] = {}
+            # 和缓存进行比对，写入成功后再刷新缓存，避免写入失败后漏记变化。
+            cached_rankings = latest_rankings_cache.setdefault(region, {}).setdefault(eid, {})
 
             # 前100强制更新
             rankings_to_insert: list[Ranking] = top100.copy()
-            for item in top100:
-                latest_rankings_cache[region][eid][item.rank] = item
 
             # borders仅发现任意榜线有更新才更新
-            border_need_update = False
             for item in borders:
-                last = latest_rankings_cache[region][eid].get(item.rank, None)
+                last = cached_rankings.get(item.rank)
                 if not last or last.score != item.score or last.uid != item.uid:
-                    border_need_update = True
+                    rankings_to_insert.extend(borders)
                     break
-            if border_need_update:
-                rankings_to_insert.extend(borders)
-                for item in borders:
-                    latest_rankings_cache[region][eid][item.rank] = item
 
             # 分数沿用原有 top100/border 追加策略；每轮成功响应另行更新轻量
             # 观测时间，供结榜固化区分“分数稳定”和“接口长期未返回该档位”。
-            await insert_rankings(
+            inserted = await insert_rankings(
                 region,
                 eid,
                 rankings_to_insert,
                 observed_rankings=[*top100, *borders],
+                record_until=record_until,
             )
+            if not inserted:
+                return (eid, 0, datetime.now().timestamp() - t)
+            cached_rankings.update((item.rank, item) for item in rankings_to_insert)
 
             return (eid, len(rankings_to_insert), datetime.now().timestamp() - t)
 
@@ -393,10 +390,12 @@ class EventTracker:
         event_id = int(tracked_event['id'])
         if now < start_time:
             return None
-        if now <= get_regular_record_end_time(tracked_event):
+        regular_record_end = get_regular_record_end_time(tracked_event)
+        if now <= regular_record_end:
             return RankingUpdatePlan(
                 event_id=event_id,
                 is_high_res=requested_high_res,
+                record_until=regular_record_end,
             )
         interval_seconds = get_final_cutoff_sample_interval_seconds()
         observed_at_ms = int(now.timestamp() * 1000)
@@ -451,10 +450,10 @@ class EventTracker:
         try:
             if not (event := get_current_event(region, fallback="prev")):
                 self.info(f"当前无进行中或已结束活动，跳过榜线更新")
-                await close_conn(region)
                 return ret
         except Exception as e:
             self.warning(f"检查当前活动时失败: {get_exc_desc(e)}")
+            return ret
 
         # 清空并非当前活动的缓存榜线数据
         event_id = event['id']
@@ -482,14 +481,15 @@ class EventTracker:
                 reserved_plans.append(plan)
                 continue
             try:
-                await reserve_final_cutoff_sample(
+                reserved = await reserve_final_cutoff_sample(
                     region,
                     plan.event_id,
                     interval_seconds,
                     plan.final_cutoff_sample_slot,
                     now,
                 )
-                reserved_plans.append(plan)
+                if reserved:
+                    reserved_plans.append(plan)
             except Exception as exc:
                 self.error(
                     f"占用结榜确认槽失败 event={plan.event_id} "
@@ -511,6 +511,7 @@ class EventTracker:
                 data,
                 plan.is_high_res,
                 plan.final_cutoff_sample_slot,
+                plan.record_until,
             )
             for plan in plans
         ]

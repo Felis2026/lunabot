@@ -16,6 +16,7 @@ from .event import (
 from .sk_sql import (
     ArchiveResult,
     Ranking, 
+    publish_verified_ranking_zip,
     query_ranking, 
     query_latest_ranking, 
     query_stable_final_cutoff_sample,
@@ -48,9 +49,6 @@ from .wl_args import (
     remove_standalone_wl,
     select_world_bloom_turn,
 )
-import zipfile
-import sqlite3
-import tempfile
 from matplotlib import pyplot as plt
 import matplotlib.dates as mdates
 import matplotlib.colors as mcolors
@@ -2193,6 +2191,7 @@ async def _(ctx: SekaiHandlerContext):
 
 SK_COMPRESS_INTERVAL_CFG = config.item('sk.backup.interval_seconds')
 SK_COMPRESS_THRESHOLD_CFG = config.item('sk.backup.threshold_days')
+SK_RECORD_AFTER_END_CFG = config.item('sk.record_time_after_event_end_minutes')
 SK_PYBD_UPLOAD_ENABLED_CFG = config.item('sk.backup.pybd_upload')
 SK_PYBD_UPLOAD_REMOTE_DIR_CFG = config.item('sk.backup.pybd_remote_dir')
 SK_PYBD_VERBOSE_CFG = config.item('sk.backup.pybd_verbose')
@@ -2391,70 +2390,26 @@ def create_verified_ranking_zip(
     zip_path: str,
     archive_result: ArchiveResult,
 ) -> None:
-    """
-    生成并复检榜线 ZIP，全部通过后再原子发布。
-
-    临时 ZIP 不得覆盖正式文件；复检会重新解压数据库并比较完整性、行数、
-    最大 ID 和最大时间，防止压缩成功但内容截断。
-    """
-
-    tmp_zip_path = zip_path + ".tmp"
-    if os.path.exists(tmp_zip_path):
-        os.remove(tmp_zip_path)
-
-    try:
-        with zipfile.ZipFile(
-            tmp_zip_path,
-            "w",
-            compression=zipfile.ZIP_DEFLATED,
-            compresslevel=9,
-        ) as archive:
-            archive.write(db_path, arcname=Path(db_path).name)
-
-        with zipfile.ZipFile(tmp_zip_path, "r") as archive:
-            bad_member = archive.testzip()
-            if bad_member:
-                raise RuntimeError(f"ZIP CRC校验失败: {bad_member}")
-            with tempfile.TemporaryDirectory(prefix="sekai-ranking-archive-") as temp_dir:
-                member_name = Path(db_path).name
-                archive.extract(member_name, temp_dir)
-                extracted_path = os.path.join(temp_dir, member_name)
-                connection = sqlite3.connect(
-                    f"file:{Path(extracted_path).as_posix()}?mode=ro&immutable=1",
-                    uri=True,
-                )
-                try:
-                    integrity = connection.execute(
-                        "PRAGMA integrity_check"
-                    ).fetchone()[0]
-                    stats = connection.execute(
-                        "SELECT COUNT(*), MAX(id), MAX(ts) FROM ranking"
-                    ).fetchone()
-                finally:
-                    connection.close()
-
-        if str(integrity).lower() != "ok":
-            raise RuntimeError(f"ZIP内数据库integrity_check失败: {integrity}")
-        expected_stats = (
-            archive_result.row_count,
-            archive_result.max_id,
-            archive_result.max_ts,
-        )
-        if tuple(stats) != expected_stats:
-            raise RuntimeError(
-                f"ZIP内数据库统计不一致: expected={expected_stats} actual={stats}"
-            )
-        os.replace(tmp_zip_path, zip_path)
-    except Exception:
-        if os.path.exists(tmp_zip_path):
-            os.remove(tmp_zip_path)
-        raise
+    """生成并复检榜线 ZIP，全部通过后再原子发布。"""
+    publish_verified_ranking_zip(
+        Path(db_path),
+        Path(zip_path),
+        archive_result,
+        unlink_source=False,
+    )
 
 
 @repeat_with_interval(SK_COMPRESS_INTERVAL_CFG, '备份榜线数据', logger)
 async def compress_ranking_data():
     """按区服处理过期榜线数据库，在最终快照满足条件后归档。"""
-    # 压缩过期榜线数据库
+    # 压缩归档至少等待常规结榜补录窗口和配置保留天数均已届满。
+    record_window = timedelta(
+        minutes=max(0, int(SK_RECORD_AFTER_END_CFG.get(10, False)))
+    )
+    archive_window = max(
+        record_window,
+        timedelta(days=SK_COMPRESS_THRESHOLD_CFG.get()),
+    )
     for region in ALL_SERVER_REGIONS:
         ctx = SekaiHandlerContext.from_region(region)
         db_path = SEKAI_DATA_DIR + f"/db/sk_{region}/*_ranking.db"
@@ -2508,32 +2463,17 @@ async def compress_ranking_data():
                         )
 
                 # 压缩
-                if datetime.now() - end_time > timedelta(days=SK_COMPRESS_THRESHOLD_CFG.get()):
-                    archive_result = await archive_database(ctx.region, tracking_id)
+                if datetime.now() - end_time > archive_window:
+                    archive_result = await archive_database(
+                        ctx.region,
+                        tracking_id,
+                        zip_path=zip_path,
+                    )
                     if not archive_result.success:
                         logger.warning(
                             f"跳过压缩榜线数据库 {db_file}: {archive_result.error}"
                         )
                         continue
-
-                    try:
-                        await run_in_pool(
-                            create_verified_ranking_zip,
-                            db_file,
-                            zip_path,
-                            archive_result,
-                        )
-                    except Exception as exc:
-                        logger.warning(
-                            f"榜线ZIP生成或复检失败 {db_file}: {get_exc_desc(exc)}"
-                        )
-                        continue
-
-                    # 正式 ZIP 已发布且复检通过，才允许清理源数据库及空辅助文件。
-                    os.remove(db_file)
-                    for auxiliary_path in (db_file + "-wal", db_file + "-shm"):
-                        if os.path.exists(auxiliary_path):
-                            os.remove(auxiliary_path)
                     logger.info(
                         f"已安全压缩榜线数据库 {db_file}: "
                         f"rows={archive_result.row_count}"
