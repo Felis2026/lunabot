@@ -1846,12 +1846,42 @@ RECOMMEND_SERVERS_CFG = config.item("deck.servers")
 _deckrec_request_id = 0
 
 
+_OMAKASE_REQUIRED_KEYS = (
+    'music_time',
+    'event_rate',
+    'base_score',
+    'base_score_auto',
+    'skill_score_solo',
+    'skill_score_auto',
+    'skill_score_multi',
+    'fever_score',
+    'fever_end_time',
+    'tap_count',
+)
+
+
+def _is_valid_omakase_meta(item: dict) -> bool:
+    """检查单条 MusicMeta 是否具备生成随机曲平均值所需的完整字段。"""
+    if any(item.get(key) is None for key in _OMAKASE_REQUIRED_KEYS):
+        return False
+    for key in ('skill_score_solo', 'skill_score_auto', 'skill_score_multi'):
+        scores = item[key]
+        if not isinstance(scores, list) or len(scores) < 6:
+            return False
+    return True
+
+
 # 添加OMAKASE音乐
 def add_omakase_music(music_metas: list[dict]) -> list[dict]:
     """从真实谱面重算一首六难度虚拟曲，返回新列表，不污染共享 MusicMeta。"""
     # 排除旧虚拟曲，避免重复追加及把历史平均值再次计入平均。
-    music_metas = [item for item in music_metas if item['music_id'] != OMAKASE_MUSIC_ID]
-    if any(item['difficulty'] in OMAKASE_MUSIC_DIFFS for item in music_metas):
+    music_metas = [item for item in music_metas if item.get('music_id') != OMAKASE_MUSIC_ID]
+    candidates = [
+        item
+        for item in music_metas
+        if item.get('difficulty') in OMAKASE_MUSIC_DIFFS and _is_valid_omakase_meta(item)
+    ]
+    if candidates:
         omakase = {
             "music_id": OMAKASE_MUSIC_ID,
             "difficulty": None,
@@ -1867,21 +1897,19 @@ def add_omakase_music(music_metas: list[dict]) -> list[dict]:
             "tap_count": 0,
         }
 
-        music_count = 0
-        for item in music_metas:
-            if item['difficulty'] in OMAKASE_MUSIC_DIFFS:
-                omakase['music_time'] += item['music_time']
-                omakase['event_rate'] += item['event_rate']
-                omakase['base_score'] += item['base_score']
-                omakase['base_score_auto'] += item['base_score_auto']
-                for i in range(6):
-                    omakase['skill_score_solo'][i] += item['skill_score_solo'][i]
-                    omakase['skill_score_auto'][i] += item['skill_score_auto'][i]
-                    omakase['skill_score_multi'][i] += item['skill_score_multi'][i]
-                omakase['fever_score'] += item['fever_score']
-                omakase['fever_end_time'] += item['fever_end_time']
-                omakase['tap_count'] += item['tap_count']
-                music_count += 1
+        music_count = len(candidates)
+        for item in candidates:
+            omakase['music_time'] += item['music_time']
+            omakase['event_rate'] += item['event_rate']
+            omakase['base_score'] += item['base_score']
+            omakase['base_score_auto'] += item['base_score_auto']
+            for i in range(6):
+                omakase['skill_score_solo'][i] += item['skill_score_solo'][i]
+                omakase['skill_score_auto'][i] += item['skill_score_auto'][i]
+                omakase['skill_score_multi'][i] += item['skill_score_multi'][i]
+            omakase['fever_score'] += item['fever_score']
+            omakase['fever_end_time'] += item['fever_end_time']
+            omakase['tap_count'] += item['tap_count']
 
         omakase['music_time'] /= music_count
         omakase['event_rate'] = int(omakase['event_rate'] / music_count)

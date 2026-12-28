@@ -1680,7 +1680,7 @@ async def compose_anvo_list_image(
 
     lock_icon = None
     try:
-        lock_icon = ctx.static_imgs.get("lock.png").convert("RGBA")
+        lock_icon = ctx.static_imgs.get("lock.png", allow_error=False).convert("RGBA")
     except Exception:
         lock_icon = None
 
@@ -2365,7 +2365,7 @@ async def get_music_audio_length(ctx: SekaiHandlerContext, mid: int) -> Optional
         return timedelta(seconds=length)
     # 尝试从music_meta获取
     music_metas = await musicmetas_json.get(raise_on_no_data=False)
-    if music_metas and (item := find_by(music_metas, 'music_id', mid)):
+    if music_metas and (item := find_by(music_metas, 'music_id', mid)) and item.get('music_time') is not None:
         length = item['music_time']
     else:
         # 尝试从音频文件获取

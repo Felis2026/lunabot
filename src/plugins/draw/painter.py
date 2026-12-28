@@ -1124,7 +1124,9 @@ def resize_keep_ratio(img: Image.Image, max_size: Union[int, float], mode='long'
         ratio *= scale
     return img.resize((int(w * ratio), int(h * ratio)), Image.Resampling.BILINEAR)
 
-def resize_by_optional_size(img: Image.Image, size: Tuple[Optional[int], Optional[int]]) -> Image.Image:
+def resize_by_optional_size(img: Optional[Image.Image], size: Optional[Tuple[Optional[int], Optional[int]]]) -> Optional[Image.Image]:
+    if img is None or size is None:
+        return img
     if size[0] is None and size[1] is None:
         return img
     if size[0] is None:

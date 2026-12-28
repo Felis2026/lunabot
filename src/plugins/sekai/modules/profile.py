@@ -3780,7 +3780,7 @@ async def get_avatar_widget_with_frame(
                 start = datetime.strptime(period[0], '%m-%d %H:%M').replace(year=now.year)
                 end = datetime.strptime(period[1], '%m-%d %H:%M').replace(year=now.year)
                 if start <= now <= end:
-                    term_limit_frame_img = ctx.static_imgs.get(limited_time_frame['path'])
+                    term_limit_frame_img = ctx.static_imgs.get(limited_time_frame['path'], allow_error=False)
                     term_limit_frame_img = resize_keep_ratio(term_limit_frame_img, avatar_w, scale=limited_time_frame.get('scale', 1.0))
                     break
             if term_limit_frame_img:

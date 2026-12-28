@@ -82,10 +82,27 @@ def _add_omakase_music(musicmetas: list[dict]) -> list[dict]:
 
     if any(item.get("music_id") == OMAKASE_MUSIC_ID for item in musicmetas):
         return musicmetas
+    required_keys = (
+        "music_time",
+        "event_rate",
+        "base_score",
+        "base_score_auto",
+        "skill_score_solo",
+        "skill_score_auto",
+        "skill_score_multi",
+        "fever_score",
+        "fever_end_time",
+        "tap_count",
+    )
     candidates = [
         item
         for item in musicmetas
         if item.get("difficulty") in OMAKASE_MUSIC_DIFFS
+        and all(item.get(key) is not None for key in required_keys)
+        and all(
+            isinstance(item[key], list) and len(item[key]) >= 6
+            for key in ("skill_score_solo", "skill_score_auto", "skill_score_multi")
+        )
     ]
     if not candidates:
         raise RuntimeError("MusicMetas 中没有可用于生成おまかせ的歌曲")

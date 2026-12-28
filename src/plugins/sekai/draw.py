@@ -55,7 +55,7 @@ def get_unit_icon(unit: str, size: int = None):
 async def get_mysekai_gate_icon(ctx: SekaiHandlerContext, gate: dict) -> Image.Image:
     """保留已有静态门图标；新门从本区服定义的缩略图读取，缺素材不阻断整张图。"""
     try:
-        return ctx.static_imgs.get(f"mysekai/gate_icon/gate_{gate.get('id', 0)}.png")
+        return ctx.static_imgs.get(f"mysekai/gate_icon/gate_{gate.get('id', 0)}.png", allow_error=False)
     except FileNotFoundError:
         asset_name = gate.get('assetbundleName')
         if asset_name:

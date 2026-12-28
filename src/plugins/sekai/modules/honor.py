@@ -66,7 +66,7 @@ async def _load_honor_medal_image(ctx: SekaiHandlerContext, medal_tier: int) -> 
     candidates = [tier] if tier == 1 else [tier, 1]
     for idx in candidates:
         try:
-            return ctx.static_imgs.get(f"honor/icon_degree_medal{idx}.png")
+            return ctx.static_imgs.get(f"honor/icon_degree_medal{idx}.png", allow_error=False)
         except Exception:
             pass
         img = await ctx.rip.img(

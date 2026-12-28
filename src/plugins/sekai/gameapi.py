@@ -23,9 +23,11 @@ class GameApiConfig:
     ad_result_api_url: Optional[str] = None
 
 
-# 获取游戏api相关配置
 def get_gameapi_config(ctx: SekaiHandlerContext) -> GameApiConfig:
-    return GameApiConfig(**(gameapi_config.get(ctx.region, {})))
+    """读取当前区服的 GameApi 配置，忽略配置文件中未声明的多余键。"""
+    raw_config = gameapi_config.get(ctx.region, {}) or {}
+    allowed_keys = set(GameApiConfig.__annotations__.keys())
+    return GameApiConfig(**{k: v for k, v in raw_config.items() if k in allowed_keys})
 
 
 # 请求游戏API data_type: json/bytes/None

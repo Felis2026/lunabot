@@ -475,7 +475,7 @@ _RM_MISSING_STATIC_WARNED: set[str] = set()
 def _load_static_img_optional(ctx: SekaiHandlerContext, rel_path: str) -> Optional[Image.Image]:
     """读取 static_images 下的可选图片，缺失时按路径去重输出 WARNING 并返回 None。"""
     try:
-        img = ctx.static_imgs.get(rel_path)
+        img = ctx.static_imgs.get(rel_path, allow_error=False)
         _RM_MISSING_STATIC_WARNED.discard(rel_path)
         return img
     except Exception as e:

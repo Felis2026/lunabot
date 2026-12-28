@@ -661,7 +661,7 @@ async def compose_mysekai_harvest_map_image(ctx: SekaiHandlerContext, harvest_ma
 
             if ftype == 'birthday_plant':
                 if settings['birthday_image']:
-                    image = ctx.static_imgs.get(settings['birthday_image'])
+                    image = ctx.static_imgs.get(settings['birthday_image'], allow_error=False)
                 else:
                     # 检查该位置的掉落以判断是哪个角色的生日花
                     cid = None
@@ -688,7 +688,7 @@ async def compose_mysekai_harvest_map_image(ctx: SekaiHandlerContext, harvest_ma
 
             else:
                 rarity = harvest_fixture['mysekaiSiteHarvestFixtureRarityType']
-                image = ctx.static_imgs.get(f"mysekai/harvest_fixture_icon/{rarity}/{asset_name}.png", (128, None))
+                image = ctx.static_imgs.get(f"mysekai/harvest_fixture_icon/{rarity}/{asset_name}.png", (128, None), allow_error=False)
 
                 point_img_size = settings['fixture_sizes'].get(ftype, settings['fixture_sizes']['default']) * scale
                 image = resize_keep_ratio(image, point_img_size)
@@ -1043,7 +1043,7 @@ async def compose_mysekai_res_image(ctx: SekaiHandlerContext, qid: int, show_har
         site_harvest_map_imgs = await asyncio.gather(*site_harvest_map_imgs)
    
     try: 
-        phenom_bg_img = ctx.static_imgs.get(f"mysekai/phenom_bg/{cur_phenom_id}.png")
+        phenom_bg_img = ctx.static_imgs.get(f"mysekai/phenom_bg/{cur_phenom_id}.png", allow_error=False)
         bg = ImageBg(phenom_bg_img)
     except: 
         bg = SEKAI_BLUE_BG

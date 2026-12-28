@@ -1878,14 +1878,31 @@ class StaticImageRes:
         self.images: Dict[str, Tuple[Image.Image, int]] = {}  # path -> (image, mtime)
         self.lock = threading.Lock()
 
-    def get(self, path: str, size: Tuple[int, int] = None) -> Image.Image:
+    def get(
+        self,
+        path: str,
+        size: Tuple[int, int] = None,
+        allow_error: bool = True,
+        default: Image.Image | None = UNKNOWN_IMG,
+    ) -> Image.Image | None:
         """读取基础目录下的图片资源，返回独立图片副本。
 
-        本地文件更新后自动重新加载，指定 size 时缩放到对应尺寸。
+        本地文件更新后自动重新加载，指定 size 时缩放到对应尺寸；
+        allow_error=True 时读取失败记录告警并返回默认占位图副本。
         """
         fullpath = pjoin(self.dir, path)
+
+        def raise_or_return_default(err: Exception):
+            if not allow_error:
+                raise err
+            logger.warning(f"静态图片资源 {fullpath} 读取失败，返回默认值")
+            if default is None:
+                return None
+            default_resized = resize_by_optional_size(default, size)
+            return default_resized.copy() if default_resized is default else default_resized
+
         if not osp.exists(fullpath):
-            raise FileNotFoundError(f"静态图片资源 {fullpath} 不存在")
+            return raise_or_return_default(FileNotFoundError(f"静态图片资源 {fullpath} 不存在"))
         try:
             with self.lock:
                 img, time = self.images.get(path, (None, None))
@@ -1898,8 +1915,8 @@ class StaticImageRes:
                 resized = resize_by_optional_size(img, size)
                 return resized.copy() if resized is img else resized
             return img.copy()
-        except:
-            raise FileNotFoundError(f"读取静态图片资源 {fullpath} 失败")
+        except Exception:
+            return raise_or_return_default(FileNotFoundError(f"读取静态图片资源 {fullpath} 失败"))
 
 
 
