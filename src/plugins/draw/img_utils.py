@@ -102,8 +102,11 @@ class TransparentAnimatedGifConverter(object):
     def _adjust_palette(self):
         """Modify the palette in the new `Image`."""
         unused_color = self._get_unused_color()
-        final_palette = chain.from_iterable(
-            self._img_p_parsedpalette.get(x, unused_color) for x in range(256))
+        # Pillow 13 的 ImagePalette.copy() 使用 self.palette[:] 切片复制，
+        # itertools.chain 不支持下标会抛 TypeError（存透明 GIF 时触发）。
+        # 这里实体化为 list，putpalette 本就期望序列类型，数据内容不变。
+        final_palette = list(chain.from_iterable(
+            self._img_p_parsedpalette.get(x, unused_color) for x in range(256)))
         self._img_p.putpalette(data=final_palette)
 
     def process(self) -> Image:
