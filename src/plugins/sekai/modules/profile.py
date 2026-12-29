@@ -3797,39 +3797,228 @@ async def get_avatar_widget_with_frame(
             ImageBox(term_limit_frame_img, use_alphablend=True, shadow=True)
     return ret
 
-# ======================= 角色等级任务总览 ======================= #
+# ================================ 角色等级任务总览 ================================ #
 
 CHAR_MISSION_SHORT_NAMES = {
     "play_live": "队长次数",
-    "play_live_ex": "队长次数(EX)",
+    "play_live_ex": "队长次数 EX",
     "waiting_room": "休息室次数",
-    "waiting_room_ex": "休息室次数(EX)",
+    "waiting_room_ex": "休息室次数 EX",
     "collect_costume_3d": "服装",
     "collect_stamp": "表情",
     "read_area_talk": "区域对话",
     "read_card_episode_first": "卡面剧情前篇",
     "read_card_episode_second": "卡面剧情后篇",
     "collect_another_vocal": "Another Vocal",
-    "area_item_level_up_character": "单人家具升级次数",
-    "area_item_level_up_unit": "团家具升级次数",
-    "area_item_level_up_reality_world": "属性道具（树&花）升级次数",
+    "area_item_level_up_character": "单人道具升级",
+    "area_item_level_up_unit": "团体道具升级",
+    "area_item_level_up_reality_world": "属性花树升级",
+    "area_item_level_up_all_character": "心愿树升级",
     "collect_member": "卡面",
-    "skill_level_up_rare": "技能等级升级次数（★4&生日卡）",
-    "skill_level_up_standard": "技能等级升级次数（★1~★3）",
-    "master_rank_up_rare": "专精等级升级次数（★4&生日卡）",
-    "master_rank_up_standard": "专精等级升级次数（★1~★3）",
+    "skill_level_up_rare": "★4与生日卡 技能升级",
+    "skill_level_up_standard": "★1~★3 技能升级",
+    "master_rank_up_rare": "★4与生日卡 专精突破",
+    "master_rank_up_standard": "★1~★3 专精突破",
     "collect_character_archive_voice": "台词",
-    "collect_mysekai_fixture": "MySekai家具数量",
-    "collect_mysekai_canvas": "MySekai画布数量",
-    "read_mysekai_fixture_unique_character_talk": "MySekai对话",
+    "collect_mysekai_fixture": "MySekai 家具",
+    "collect_mysekai_canvas": "MySekai 画布",
+    "read_mysekai_fixture_unique_character_talk": "MySekai 对话",
+}
+
+CHAR_MISSION_UNIT_WORDS = {
+    "collect_member": "张",
+    "collect_stamp": "个",
+    "collect_costume_3d": "件",
+    "collect_character_archive_voice": "条",
+    "collect_another_vocal": "首",
+    "read_area_talk": "条",
+    "read_card_episode_first": "篇",
+    "read_card_episode_second": "篇",
+    "skill_level_up_rare": "级",
+    "skill_level_up_standard": "级",
+    "master_rank_up_rare": "次",
+    "master_rank_up_standard": "次",
+    "area_item_level_up_character": "次",
+    "area_item_level_up_unit": "次",
+    "area_item_level_up_reality_world": "次",
+    "area_item_level_up_all_character": "次",
+    "read_mysekai_fixture_unique_character_talk": "条",
+    "collect_mysekai_fixture": "件",
+    "collect_mysekai_canvas": "张",
+    "play_live": "次",
+    "play_live_ex": "次",
+    "waiting_room": "次",
+    "waiting_room_ex": "次",
 }
 
 CHAR_MISSION_EX_TYPES = {"play_live_ex", "waiting_room_ex"}
 CHAR_MISSION_EX_BASE_TYPES = {"play_live", "waiting_room"}
 
+CHAR_MISSION_GROUP_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "收集与剧情",
+        (
+            "collect_member",
+            "collect_stamp",
+            "collect_costume_3d",
+            "collect_character_archive_voice",
+            "collect_another_vocal",
+            "read_area_talk",
+            "read_card_episode_first",
+            "read_card_episode_second",
+        ),
+    ),
+    (
+        "卡牌养成",
+        (
+            "skill_level_up_rare",
+            "skill_level_up_standard",
+            "master_rank_up_rare",
+            "master_rank_up_standard",
+        ),
+    ),
+    (
+        "世界道具与烤森",
+        (
+            "area_item_level_up_character",
+            "area_item_level_up_unit",
+            "area_item_level_up_reality_world",
+            "area_item_level_up_all_character",
+            "read_mysekai_fixture_unique_character_talk",
+            "collect_mysekai_fixture",
+            "collect_mysekai_canvas",
+        ),
+    ),
+)
+
+# 14 项可核验余量任务的文案模板（含日服心愿树升级）：(绿标, 红标不足, 红标零余量, 快捷动作, 快捷依据, 排序成本层级)
+_CR_HEADROOM_TEMPLATES: dict[str, tuple[str, str, str, str, str, int]] = {
+    "collect_another_vocal": (
+        "可换 {avail} 首", "仅 {avail} 首可换", "实装已集齐",
+        "再换 {gap:,} 首", "当前还有 {avail:,} 首实装未换", 3,
+    ),
+    "read_area_talk": (
+        "未读 {avail} 条", "仅 {avail} 条未读", "当前无未读",
+        "再读 {gap:,} 条", "地图现有 {avail:,} 条已解锁未读", 0,
+    ),
+    "read_card_episode_first": (
+        "未读 {avail} 篇", "仅 {avail} 篇未读", "持有已读完",
+        "再读 {gap:,} 篇", "已持有卡尚有 {avail:,} 篇未读", 0,
+    ),
+    "read_card_episode_second": (
+        "未读 {avail} 篇", "仅 {avail} 篇未读", "持有已读完",
+        "再读 {gap:,} 篇", "已持有卡尚有 {avail:,} 篇未读", 1,
+    ),
+    "skill_level_up_rare": (
+        "可升 {avail} 级", "仅 {avail} 级可升", "持有已升满",
+        "再升 {gap:,} 级", "已持有卡尚有 {avail:,} 级可升", 3,
+    ),
+    "skill_level_up_standard": (
+        "可升 {avail} 级", "仅 {avail} 级可升", "持有已升满",
+        "再升 {gap:,} 级", "已持有卡尚有 {avail:,} 级可升", 2,
+    ),
+    "master_rank_up_rare": (
+        "可升 {avail} 次", "仅 {avail} 次可升", "持有已升满",
+        "再升 {gap:,} 次", "已持有卡尚有 {avail:,} 次可升", 3,
+    ),
+    "master_rank_up_standard": (
+        "可升 {avail} 次", "仅 {avail} 次可升", "持有已升满",
+        "再升 {gap:,} 次", "已持有卡尚有 {avail:,} 次可升", 2,
+    ),
+    "area_item_level_up_character": (
+        "可升 {avail} 次", "仅 {avail} 次可升", "道具已升满",
+        "再升 {gap:,} 次", "当前角色道具尚可升 {avail:,} 次", 1,
+    ),
+    "area_item_level_up_unit": (
+        "可升 {avail} 次", "仅 {avail} 次可升", "道具已升满",
+        "再升 {gap:,} 次", "所属团体道具尚可升 {avail:,} 次", 1,
+    ),
+    "area_item_level_up_reality_world": (
+        "可升 {avail} 次", "仅 {avail} 次可升", "道具已升满",
+        "再升 {gap:,} 次", "属性花树尚可升 {avail:,} 次", 1,
+    ),
+    "area_item_level_up_all_character": (
+        "可升 {avail} 次", "仅 {avail} 次可升", "道具已升满",
+        "再升 {gap:,} 次", "想いの大樹尚可升 {avail:,} 次", 1,
+    ),
+    "read_mysekai_fixture_unique_character_talk": (
+        "未读 {avail} 条", "仅 {avail} 条未读", "当前无未读",
+        "再读 {gap:,} 条", "烤森现有 {avail:,} 条已解锁未读", 0,
+    ),
+    "collect_mysekai_canvas": (
+        "可做 {avail} 张", "仅 {avail} 张可做", "持有已做完",
+        "再做 {gap:,} 张", "已持有卡尚有 {avail:,} 张未做画布", 2,
+    ),
+}
+
+# 角色等级任务总览图布局与配色常量
+_CR_PANEL_W = 1120
+_CR_INNER_W = 1076
+_CR_CARD_BG = (255, 255, 255, 140)
+_CR_CARD_BG_EMPHASIS = (255, 255, 255, 175)
+_CR_CARD_BG_BLUE = (228, 242, 255, 178)
+_CR_CARD_BG_GREEN = (218, 248, 232, 176)
+_CR_INK_1 = (20, 22, 28, 255)
+_CR_INK_2 = (44, 50, 62, 255)
+_CR_INK_3 = (72, 80, 96, 255)
+_CR_TRACK_BG = (76, 90, 112, 74)
+_CR_TAG_OK_BG = (212, 246, 228, 238)
+_CR_TAG_BLUE_BG = (214, 236, 255, 242)
+_CR_TAG_ROSE_BG = (254, 224, 230, 238)
+_CR_TAG_VIOLET_BG = (236, 224, 254, 238)
+_CR_COL_BLUE = (22, 90, 204, 255)
+_CR_COL_JADE = (14, 134, 76, 255)
+_CR_COL_JADE_BAR = (36, 178, 112, 255)
+_CR_COL_AMBER_BAR = (238, 174, 42, 255)
+_CR_COL_ORANGE_BAR = (242, 138, 54, 255)
+_CR_COL_ROSE = (196, 44, 68, 255)
+_CR_COL_ROSE_BAR = (232, 86, 102, 255)
+_CR_COL_VIOLET = (114, 48, 194, 255)
+_CR_COL_VIOLET_BAR = (146, 94, 224, 255)
+
+_CR_OVERVIEW_REQUIRED_SUITE_KEYS = (
+    "userGamedata",
+    "userDecks",
+    "upload_time",
+    "userCards",
+    "userCharacterMissionV2s",
+    "userCharacterMissionV2Statuses",
+    "userCharacters",
+)
+_CR_OVERVIEW_OPTIONAL_SUITE_KEYS = (
+    "userAreas",
+    "userMusicVocals",
+    "userActionSets",
+    "userReleaseConditions",
+    "userMysekaiCanvases",
+    "userMysekaiCharacterTalks",
+)
+
+# 按区服缓存 MasterData 只读衍生索引，保留当前表引用以对象身份校验，避免热更新后 id() 地址复用命中旧索引。
+_CR_MD_CACHE: dict[tuple[str, str], tuple[tuple[object, ...], object]] = {}
+
+
+def _cr_cached_index(region: str, name: str, tables: tuple[object, ...], builder):
+    """缓存只读 MasterData 衍生索引，以底层表对象身份 (is) 作为失效依据。"""
+    key = (region, name)
+    cached = _CR_MD_CACHE.get(key)
+    if (
+        cached is not None
+        and len(cached[0]) == len(tables)
+        and all(old is new for old, new in zip(cached[0], tables))
+    ):
+        return cached[1]
+    built = builder()
+    _CR_MD_CACHE[key] = (tables, built)
+    return built
+
 
 def _char_mission_short_name(mission_type: str) -> str:
     return CHAR_MISSION_SHORT_NAMES.get(mission_type, mission_type)
+
+
+def _char_mission_unit_word(mission_type: str) -> str:
+    return CHAR_MISSION_UNIT_WORDS.get(mission_type, "次")
 
 
 def _get_pg_requirement_by_seq(
@@ -3847,161 +4036,522 @@ def _get_pg_requirement_by_seq(
     return req
 
 
-def _calc_mission_percent(current: int, upper: int | None) -> str:
-    if upper is None or upper <= 0:
-        return "-"
-    return f"{min(current / upper * 100, 100.0):.1f}%"
+def _build_cr_pg_index(parameter_groups: list[dict]) -> dict:
+    """整理角色任务参数组索引，保留需求、经验与第 31 回目起水晶奖励。"""
+    pg_seq_requirements: dict[int, list[tuple[int, int]]] = {}
+    pg_seq_rules: dict[int, list[tuple[int, int, int, int]]] = {}
+    pg_max_requirement: dict[int, int] = {}
+    pg_seq_exp: dict[tuple[int, int], int] = {}
+    for item in parameter_groups:
+        pgid = int(item["id"])
+        seq = int(item["seq"])
+        req = int(item["requirement"])
+        exp = int(item.get("exp", 0))
+        qty = int(item.get("quantity", 0))
+        pg_seq_requirements.setdefault(pgid, []).append((seq, req))
+        pg_seq_rules.setdefault(pgid, []).append((seq, req, exp, qty))
+        if req > pg_max_requirement.get(pgid, 0):
+            pg_max_requirement[pgid] = req
+        pg_seq_exp[(pgid, seq)] = exp
+    for items in pg_seq_requirements.values():
+        items.sort(key=lambda x: x[0])
+    for items in pg_seq_rules.values():
+        items.sort(key=lambda x: x[0])
+    return {
+        "seq_req": pg_seq_requirements,
+        "seq_rules": pg_seq_rules,
+        "max_req": pg_max_requirement,
+        "seq_exp": pg_seq_exp,
+    }
 
 
-def _draw_single_progress(
-    line_title: str,
-    current: int,
-    upper: int | None,
-    ratio: float,
-    bar_width: int,
-    bar_color: Color,
-    title_size: int = 16,
-    title_align: str = "l",
-    title_badge: str | None = None,
-    next_need: int | None = None,
-    next_exp: int | None = None,
-):
-    style_title = TextStyle(font=DEFAULT_BOLD_FONT, size=title_size, color=(35, 35, 35, 255))
-    style_text = TextStyle(font=DEFAULT_FONT, size=15, color=(55, 55, 55, 255))
-
-    if line_title:
-        if title_badge:
-            with Frame().set_w(bar_width).set_content_align(title_align):
-                with HSplit().set_content_align(title_align).set_item_align('c').set_sep(8):
-                    TextBox(line_title, style_title)
-                    TextBox(title_badge, TextStyle(font=DEFAULT_BOLD_FONT, size=16, color=(55, 55, 55, 255))) \
-                        .set_bg(roundrect_bg(fill=(255, 255, 255, 180), radius=8)).set_padding((8, 2))
-        else:
-            TextBox(line_title, style_title).set_w(bar_width).set_content_align(title_align)
-        Spacer(w=bar_width, h=4)
-
-    raw_ratio = ratio
-    if upper is not None and upper > 0:
-        raw_ratio = current / upper
-    final_bar_color = (255, 50, 50, 255)
-    if raw_ratio >= 1.0:
-        final_bar_color = (100, 255, 100, 255)
-    elif raw_ratio > 0.8:
-        final_bar_color = (255, 255, 100, 255)
-    elif raw_ratio > 0.6:
-        final_bar_color = (255, 200, 100, 255)
-    elif raw_ratio > 0.4:
-        final_bar_color = (255, 150, 100, 255)
-    elif raw_ratio > 0.2:
-        final_bar_color = (255, 100, 100, 255)
-
-    with Frame().set_w(bar_width).set_h(18).set_content_align('lt'):
-        progress = max(0.0, min(ratio, 1.0))
-        total_w, total_h, border = bar_width, 14, 2
-        progress_w = int((total_w - border * 2) * progress)
-        progress_h = total_h - border * 2
-
-        if progress > 0:
-            Spacer(w=total_w, h=total_h).set_bg(RoundRectBg(fill=(100, 100, 100, 255), radius=total_h // 2))
-            Spacer(w=progress_w, h=progress_h).set_bg(
-                RoundRectBg(fill=final_bar_color, radius=(total_h - border) // 2)
-            ).set_offset((border, border))
-
-            for i in range(1, 5):
-                lx = int((total_w - border * 2) * (i / 5.0))
-                line_color = (100, 100, 100, 255) if i / 5.0 < progress else (150, 150, 150, 255)
-                Spacer(w=1, h=total_h // 2 - 1).set_bg(FillBg(line_color)).set_offset((border + lx - 1, total_h // 2))
-        else:
-            Spacer(w=total_w, h=total_h).set_bg(RoundRectBg(fill=(100, 100, 100, 100), radius=total_h // 2))
-
-    upper_text = "∞" if upper is None else f"{upper:,}"
-    pct_text = _calc_mission_percent(current, upper)
-    with HSplit().set_content_align('c').set_item_align('c').set_sep(8):
-        TextBox(f"{current:,}/{upper_text} ({pct_text})", style_text).set_content_align('l')
-        if next_need is not None:
-            exp_text = "?" if next_exp is None else str(next_exp)
-            TextBox(
-                f"下一档{current:,}/{next_need:,} EXP+{exp_text}",
-                TextStyle(font=DEFAULT_FONT, size=14, color=(80, 80, 80, 255)),
-            ).set_content_align('r')
-        else:
-            TextBox(
-                "下一档已满",
-                TextStyle(font=DEFAULT_FONT, size=14, color=(80, 80, 80, 255)),
-            ).set_content_align('r')
+def _get_ex_round_rule(pg_seq_rules: dict[int, list[tuple[int, int, int, int]]], pgid: int, round_no: int) -> tuple[int, int, int]:
+    """返回指定 EX 回目的 (本轮需求, 经验奖励, 水晶奖励)。"""
+    req = exp = qty = 0
+    for seq, item_req, item_exp, item_qty in pg_seq_rules.get(pgid, ()):
+        if seq > round_no:
+            break
+        req, exp, qty = item_req, item_exp, item_qty
+    return req, exp, qty
 
 
-def _build_single_mission_card(
-    title: str,
-    current: int,
-    upper: int | None,
-    ratio: float,
-    card_w: int,
-    bar_color: Color = (82, 165, 255, 255),
-    next_need: int | None = None,
-    next_exp: int | None = None,
-) -> Frame:
-    with Frame().set_w(card_w).set_bg(roundrect_bg(fill=(255, 255, 255, 140))).set_padding((12, 10)) as card:
-        with VSplit().set_content_align('l').set_item_align('l').set_sep(10):
-            _draw_single_progress(
-                title,
-                current,
-                upper,
-                ratio,
-                bar_width=card_w - 24,
-                bar_color=bar_color,
-                title_size=20,
-                title_align='c',
-                next_need=next_need,
-                next_exp=next_exp,
+def _calc_ex_round_and_progress(
+    pg_seq_rules: dict[int, list[tuple[int, int, int, int]]],
+    total: int,
+    pgid: int,
+) -> tuple[int, int, int, int, int]:
+    """根据 EX 累计次数返回 (当前回目, 本轮已累计, 本轮需求, 本轮经验, 本轮水晶)。"""
+    rem = max(0, int(total))
+    round_no = 1
+    while True:
+        req, exp, qty = _get_ex_round_rule(pg_seq_rules, pgid, round_no)
+        if req <= 0 or rem < req:
+            return round_no, rem, req, exp, qty
+        rem -= req
+        round_no += 1
+
+
+def _build_cr_cards_index(cards: list[dict], card_episodes: list[dict]) -> dict[int, dict[int, tuple[bool, int, int, int | None, int | None]]]:
+    """按角色归类卡牌稀有度、实装时间、剧情篇数及前后篇 ID（兼容无剧情联动卡与乱序剧情列表）。"""
+    ep_counts: dict[int, int] = {}
+    ep_part_ids: dict[int, list[int | None]] = {}
+    for ep in card_episodes:
+        cid_card = ep.get("cardId")
+        if cid_card is None:
+            continue
+        card_id = int(cid_card)
+        ep_counts[card_id] = ep_counts.get(card_id, 0) + 1
+        ep_id = ep.get("id")
+        if ep_id is not None:
+            pair = ep_part_ids.setdefault(card_id, [None, None])
+            part = ep.get("cardEpisodePartType")
+            seq = ep.get("seq")
+            if part == "first_part" or (part is None and seq == 1):
+                pair[0] = int(ep_id)
+            elif part == "second_part" or (part is None and seq == 2):
+                pair[1] = int(ep_id)
+    by_cid: dict[int, dict[int, tuple[bool, int, int, int | None, int | None]]] = {}
+    for card in cards:
+        cid = int(card.get("characterId", 0))
+        card_id = int(card["id"])
+        is_rare = card.get("cardRarityType") in ("rarity_4", "rarity_birthday")
+        release_at = int(card.get("releaseAt") or 0)
+        ep1_id, ep2_id = ep_part_ids.get(card_id, [None, None])
+        by_cid.setdefault(cid, {})[card_id] = (is_rare, release_at, ep_counts.get(card_id, 0), ep1_id, ep2_id)
+    return by_cid
+
+
+def _build_cr_area_items_index(area_item_levels: list[dict]) -> dict:
+    """按目标维度建立区域道具满级映射，兼容虚拟歌手多道具与日服心愿树。"""
+    chara_items: dict[int, dict[int, int]] = {}
+    unit_items: dict[str, dict[int, int]] = {}
+    attr_items: dict[int, int] = {}
+    all_items: dict[int, int] = {}
+    for row in area_item_levels:
+        aid = int(row["areaItemId"])
+        lv = int(row["level"])
+        target, val = get_area_item_target(row)
+        if target == "chara" and val is not None:
+            bucket = chara_items.setdefault(int(val), {})
+            if lv > bucket.get(aid, 0):
+                bucket[aid] = lv
+        elif target == "unit" and val:
+            bucket = unit_items.setdefault(str(val), {})
+            if lv > bucket.get(aid, 0):
+                bucket[aid] = lv
+        elif target == "attr":
+            if lv > attr_items.get(aid, 0):
+                attr_items[aid] = lv
+        elif target == "all":
+            if lv > all_items.get(aid, 0):
+                all_items[aid] = lv
+    return {
+        "chara": chara_items,
+        "unit": unit_items,
+        "attr": attr_items,
+        "all": all_items,
+    }
+
+
+def _build_cr_anvo_index(music_vocals: list[dict]) -> dict[int, tuple[tuple[int, int], ...]]:
+    """按角色提取可计入角色等级任务的 Another Vocal 版本 (ID, 公开时间)（含单人与合唱版本）。"""
+    by_cid: dict[int, dict[int, int]] = {}
+    for row in music_vocals:
+        if row.get("musicVocalType") != "another_vocal":
+            continue
+        vid = row.get("id")
+        if vid is None:
+            continue
+        vid_i = int(vid)
+        pub_at = int(row.get("archivePublishedAt") or 0)
+        for ch in (row.get("characters") or ()):
+            if ch.get("characterType", "game_character") != "game_character":
+                continue
+            cid = ch.get("characterId")
+            if cid is not None:
+                by_cid.setdefault(int(cid), {})[vid_i] = pub_at
+    return {cid: tuple(sorted(items.items())) for cid, items in by_cid.items()}
+
+
+def _build_cr_action_sets_index(action_sets: list[dict]) -> dict[int, list[tuple[int, int, int]]]:
+    """按角色提取常驻可归档区域对话的 (对话ID, 解锁条件ID, 公开时间)。"""
+    by_cid: dict[int, list[tuple[int, int, int]]] = {}
+    for row in action_sets:
+        if row.get("actionSetType") != "normal" or row.get("archiveDisplayType") == "none" or not row.get("scenarioId"):
+            continue
+        aid = int(row["id"])
+        rc_id = int(row.get("releaseConditionId") or 1)
+        pub_at = int(row.get("archivePublishedAt") or 0)
+        for cid in row.get("characterIds") or ():
+            by_cid.setdefault(int(cid), []).append((aid, rc_id, pub_at))
+    return by_cid
+
+
+def _build_cr_mysekai_talks_index(
+    game_character_units: list[dict],
+    unit_groups: list[dict],
+    talks: list[dict],
+    conditions: list[dict],
+    condition_groups: list[dict],
+) -> dict[int, tuple[frozenset[int], int]]:
+    """建立烤森家具专属对话映射：talkId -> (涉及角色集合, 归档去重组ID)。"""
+    gcu_to_cid = {int(x["id"]): int(x["gameCharacterId"]) for x in game_character_units if "id" in x and "gameCharacterId" in x}
+    grp_to_cids: dict[int, frozenset[int]] = {}
+    for g in unit_groups:
+        cids = set()
+        for k, v in g.items():
+            if k.startswith("gameCharacterUnitId") and v:
+                cid = gcu_to_cid.get(int(v))
+                if cid is not None:
+                    cids.add(cid)
+        if cids:
+            grp_to_cids[int(g["id"])] = frozenset(cids)
+
+    fixture_cond_ids = {
+        int(c["id"]) for c in conditions
+        if c.get("mysekaiCharacterTalkConditionType") == "mysekai_fixture_id"
+    }
+    fixture_cond_groups: set[int] = set()
+    for cg in condition_groups:
+        if int(cg.get("mysekaiCharacterTalkConditionId", 0)) in fixture_cond_ids:
+            fixture_cond_groups.add(int(cg["groupId"]))
+
+    talk_index: dict[int, tuple[frozenset[int], int]] = {}
+    for t in talks:
+        cgid = t.get("mysekaiCharacterTalkConditionGroupId")
+        if cgid is None or int(cgid) not in fixture_cond_groups:
+            continue
+        cids = grp_to_cids.get(int(t.get("mysekaiGameCharacterUnitGroupId", 0)))
+        if not cids:
+            continue
+        tid = int(t["id"])
+        arch_gid = int(t.get("characterArchiveMysekaiCharacterTalkGroupId") or tid)
+        talk_index[tid] = (cids, arch_gid)
+    return talk_index
+
+
+def _compute_cr_mission_headroom(
+    profile: dict,
+    cid: int,
+    *,
+    ref_time_ms: int,
+    cards_index: dict[int, dict[int, tuple]] | None = None,
+    area_items_index: dict | None = None,
+    anvo_index: dict[int, tuple[tuple[int, int], ...]] | None = None,
+    action_sets_index: dict[int, list[tuple[int, int, int]]] | None = None,
+    mysekai_talks_index: dict[int, tuple[frozenset[int], int]] | None = None,
+    mission_progress: dict[str, int] | None = None,
+) -> dict[str, int]:
+    """按 Suite 当前已持有与已解锁数据计算各任务可直接推进余量。
+
+    仅对 Suite 与 MasterData 均具备有效字段的任务返回非空整数；
+    当可选列表被数据源裁剪为空列表且与已有任务进度矛盾时自动省略，避免误导推荐。
+    """
+    avail: dict[str, int] = {}
+    prog_by_type = mission_progress or {}
+
+    if profile.get("userCards") is not None and cards_index is not None:
+        char_cards = cards_index.get(cid, {})
+        owned_cards = {
+            int(uc["cardId"]): uc
+            for uc in (profile.get("userCards") or [])
+            if int(uc.get("cardId", 0)) in char_cards
+        }
+        ep1 = ep2 = slv_r = slv_s = mr_r = mr_s = 0
+        for card_id, uc in owned_cards.items():
+            card_meta = char_cards[card_id]
+            is_rare = card_meta[0]
+            ep_cnt = card_meta[2]
+            ep1_id = card_meta[3] if len(card_meta) >= 5 else None
+            ep2_id = card_meta[4] if len(card_meta) >= 5 else None
+            ueps = uc.get("episodes") or []
+            uep_by_id = {
+                int(e["cardEpisodeId"]): e
+                for e in ueps
+                if e.get("cardEpisodeId") is not None
+            }
+            if ep_cnt >= 1:
+                ep1_obj = uep_by_id.get(ep1_id) if (ep1_id is not None and uep_by_id) else (ueps[0] if len(ueps) >= 1 else None)
+                if ep1_obj is None or ep1_obj.get("scenarioStatus") != "already_read":
+                    ep1 += 1
+            if ep_cnt >= 2:
+                ep2_obj = uep_by_id.get(ep2_id) if (ep2_id is not None and uep_by_id) else (ueps[1] if len(ueps) >= 2 else None)
+                if ep2_obj is None or ep2_obj.get("scenarioStatus") != "already_read":
+                    ep2 += 1
+            slv_rem = max(0, 4 - int(uc.get("skillLevel", 1)))
+            mr_rem = max(0, 5 - int(uc.get("masterRank", 0)))
+            if is_rare:
+                slv_r += slv_rem
+                mr_r += mr_rem
+            else:
+                slv_s += slv_rem
+                mr_s += mr_rem
+        avail["read_card_episode_first"] = ep1
+        avail["read_card_episode_second"] = ep2
+        avail["skill_level_up_rare"] = slv_r
+        avail["skill_level_up_standard"] = slv_s
+        avail["master_rank_up_rare"] = mr_r
+        avail["master_rank_up_standard"] = mr_s
+
+        if profile.get("userMysekaiCanvases") is not None:
+            raw_canvases = profile.get("userMysekaiCanvases") or []
+            if raw_canvases or prog_by_type.get("collect_mysekai_canvas", 0) == 0:
+                made_canvases = {
+                    int(c["cardId"])
+                    for c in raw_canvases
+                    if c.get("cardId") is not None
+                }
+                avail["collect_mysekai_canvas"] = sum(1 for card_id in owned_cards if card_id not in made_canvases)
+
+    if profile.get("userAreas") and area_items_index is not None:
+        user_ai_lv: dict[int, int] = {}
+        for area in (profile.get("userAreas") or []):
+            for ai in (area.get("areaItems") or []):
+                aid = int(ai["areaItemId"])
+                lv = int(ai.get("level", 0))
+                if lv > user_ai_lv.get(aid, 0):
+                    user_ai_lv[aid] = lv
+        chara_caps = area_items_index["chara"].get(cid, {})
+        if chara_caps:
+            avail["area_item_level_up_character"] = sum(max(0, cap - user_ai_lv.get(aid, 0)) for aid, cap in chara_caps.items())
+        unit_key = CID_UNIT_MAP.get(cid)
+        unit_caps = area_items_index["unit"].get(unit_key, {}) if unit_key else {}
+        if unit_caps:
+            avail["area_item_level_up_unit"] = sum(max(0, cap - user_ai_lv.get(aid, 0)) for aid, cap in unit_caps.items())
+        attr_caps = area_items_index["attr"]
+        if attr_caps:
+            avail["area_item_level_up_reality_world"] = sum(max(0, cap - user_ai_lv.get(aid, 0)) for aid, cap in attr_caps.items())
+        all_caps = area_items_index["all"]
+        if all_caps:
+            avail["area_item_level_up_all_character"] = sum(max(0, cap - user_ai_lv.get(aid, 0)) for aid, cap in all_caps.items())
+
+    if profile.get("userMusicVocals") is not None and anvo_index is not None:
+        raw_vocals = profile.get("userMusicVocals") or []
+        if raw_vocals or prog_by_type.get("collect_another_vocal", 0) == 0:
+            user_vocals = {
+                int(v["musicVocalId"])
+                for v in raw_vocals
+                if v.get("musicVocalId") is not None
+            }
+            char_vocals = anvo_index.get(cid, ())
+            avail["collect_another_vocal"] = sum(
+                1 for vid, pub_at in char_vocals if pub_at <= ref_time_ms and vid not in user_vocals
             )
-    return card
+
+    # 部分区服 Suite 会将 userActionSets / userReleaseConditions 裁剪为空列表，空表且已有阅读进度时跳过核验。
+    raw_action_sets = profile.get("userActionSets")
+    raw_release_conds = profile.get("userReleaseConditions")
+    if (
+        raw_action_sets is not None
+        and raw_release_conds
+        and action_sets_index is not None
+        and (raw_action_sets or prog_by_type.get("read_area_talk", 0) == 0)
+    ):
+        read_ids = {
+            int(r["id"])
+            for r in raw_action_sets
+            if r.get("status") == "already_read" and r.get("id") is not None
+        }
+        unlocked_rcs = {
+            int(r["releaseConditionId"])
+            for r in raw_release_conds
+            if r.get("releaseConditionId") is not None
+        }
+        avail["read_area_talk"] = sum(
+            1
+            for aid, rc_id, pub_at in action_sets_index.get(cid, ())
+            if pub_at <= ref_time_ms and aid not in read_ids and (rc_id <= 1 or rc_id in unlocked_rcs)
+        )
+
+    if profile.get("userMysekaiCharacterTalks") is not None and mysekai_talks_index is not None:
+        raw_ms_talks = profile.get("userMysekaiCharacterTalks") or []
+        if raw_ms_talks or prog_by_type.get("read_mysekai_fixture_unique_character_talk", 0) == 0:
+            read_groups: set[int] = set()
+            unread_groups: set[int] = set()
+            for ut in raw_ms_talks:
+                tid = ut.get("mysekaiCharacterTalkId")
+                if tid is None:
+                    continue
+                info = mysekai_talks_index.get(int(tid))
+                if info is None or cid not in info[0]:
+                    continue
+                if ut.get("isRead"):
+                    read_groups.add(info[1])
+                else:
+                    unread_groups.add(info[1])
+            avail["read_mysekai_fixture_unique_character_talk"] = len(unread_groups - read_groups)
+
+    return avail
 
 
-def _build_dual_mission_card(
-    title: str,
-    normal_current: int,
-    normal_upper: int | None,
-    normal_ratio: float,
-    normal_next_need: int | None,
-    normal_next_exp: int | None,
-    ex_current: int,
-    ex_upper: int | None,
-    ex_ratio: float,
-    ex_next_need: int | None,
-    ex_next_exp: int | None,
-    card_w: int,
-    ex_round_text: str,
-) -> Frame:
-    with Frame().set_w(card_w).set_bg(roundrect_bg(fill=(255, 255, 255, 155))).set_padding((12, 10)) as card:
-        with VSplit().set_content_align('l').set_item_align('l').set_sep(10):
-            with Frame().set_w(card_w - 24).set_content_align('c'):
-                with HSplit().set_content_align('c').set_item_align('c').set_sep(8):
-                    TextBox(title, TextStyle(font=DEFAULT_BOLD_FONT, size=20, color=(20, 20, 20, 255))).set_content_align('c')
-            _draw_single_progress(
-                "普通任务",
-                normal_current,
-                normal_upper,
-                normal_ratio,
-                bar_width=card_w - 24,
-                bar_color=(84, 170, 255, 255),
-                title_align='c',
-                next_need=normal_next_need,
-                next_exp=normal_next_exp,
-            )
-            _draw_single_progress(
-                "EX任务",
-                ex_current,
-                ex_upper,
-                ex_ratio,
-                bar_width=card_w - 24,
-                bar_color=(255, 145, 84, 255),
-                title_align='c',
-                title_badge=ex_round_text,
-                next_need=ex_next_need,
-                next_exp=ex_next_exp,
-            )
-    return card
+def _resolve_cr_headroom_tag(
+    mission_type: str,
+    avail: int | None,
+    gap: int | None,
+) -> tuple[str | None, str | None, str | None, str | None, int]:
+    """根据余量与下档差值生成卡片标签与顶部快捷推荐文案。
+
+    Returns:
+        (tag_text, tag_kind, shortcut_action, shortcut_proof, cost_tier)
+        tag_kind 取值为 "ready" / "short" / "blocked" / None。
+    """
+    if avail is None or gap is None or gap <= 0:
+        return None, None, None, None, 9
+    tpl = _CR_HEADROOM_TEMPLATES.get(mission_type)
+    if tpl is None:
+        return None, None, None, None, 9
+    ready_tpl, short_tpl, zero_tpl, act_tpl, proof_tpl, cost_tier = tpl
+    if avail >= gap:
+        return (
+            ready_tpl.format(avail=avail),
+            "ready",
+            act_tpl.format(gap=gap),
+            proof_tpl.format(avail=avail),
+            cost_tier,
+        )
+    if avail > 0:
+        return short_tpl.format(avail=avail), "short", None, None, cost_tier
+    return zero_tpl, "blocked", None, None, cost_tier
+
+
+def _resolve_cr_header_status(
+    cur_lv: int,
+    cur_exp: int,
+    cur_total_exp: int,
+    pending_exp: int,
+    final_lv: int,
+    final_exp: int,
+    char_level_total_exp: dict[int, int],
+) -> dict:
+    """按当前等级与未领取经验生成顶部标题栏的 4 种标准状态文案与进度比例。"""
+    max_lv = max(char_level_total_exp.keys(), default=cur_lv)
+    cur_need = max(1, char_level_total_exp.get(cur_lv + 1, char_level_total_exp.get(cur_lv, 0)) - char_level_total_exp.get(cur_lv, 0))
+    final_need = max(1, char_level_total_exp.get(final_lv + 1, char_level_total_exp.get(final_lv, 0)) - char_level_total_exp.get(final_lv, 0))
+
+    if cur_lv >= max_lv:
+        exp_text = f"累计经验 {cur_total_exp:,}"
+        if pending_exp > 0:
+            exp_text += f"   待领取 +{pending_exp:,} EXP"
+        return {
+            "after_lv_badge": None,
+            "exp_text": exp_text,
+            "status_badge": "已达当前等级上限",
+            "status_ok": True,
+            "bar_ratio": 1.0,
+        }
+
+    if pending_exp <= 0:
+        remain = max(0, cur_need - cur_exp)
+        return {
+            "after_lv_badge": None,
+            "exp_text": f"当前经验 {cur_exp:,} / {cur_need:,}",
+            "status_badge": f"升至 Lv.{cur_lv + 1} 还差 {remain:,} EXP",
+            "status_ok": False,
+            "bar_ratio": min(max(cur_exp / cur_need, 0.0), 1.0),
+        }
+
+    exp_text = f"当前 {cur_exp:,} / {cur_need:,}   待领取 +{pending_exp:,} EXP"
+    if final_lv >= max_lv:
+        return {
+            "after_lv_badge": f"领后 Lv.{max_lv}",
+            "exp_text": exp_text,
+            "status_badge": "已达当前等级上限",
+            "status_ok": True,
+            "bar_ratio": 1.0,
+        }
+
+    final_remain = max(0, final_need - final_exp)
+    return {
+        "after_lv_badge": f"领后 Lv.{final_lv}" if final_lv > cur_lv else None,
+        "exp_text": exp_text,
+        "status_badge": f"领后升至 Lv.{final_lv + 1} 还差 {final_remain:,} EXP",
+        "status_ok": False,
+        "bar_ratio": min(max(final_exp / final_need, 0.0), 1.0),
+    }
+
+
+def _cr_progress_ramp_color(ratio: float) -> tuple[int, int, int, int]:
+    if ratio >= 0.75:
+        return _CR_COL_JADE_BAR
+    if ratio >= 0.50:
+        return _CR_COL_AMBER_BAR
+    if ratio >= 0.25:
+        return _CR_COL_ORANGE_BAR
+    return _CR_COL_ROSE_BAR
+
+
+def _render_cr_ticked_bars(
+    specs: list[tuple[str, float, int, int, tuple[int, int, int, int], int]],
+) -> dict[str, Image.Image]:
+    """在工作线程中批量绘制 2x 抗锯齿分格胶囊进度条，避免阻塞事件循环。"""
+    result: dict[str, Image.Image] = {}
+    s = 2
+    for key, ratio, width, height, fill_rgba, ticks in specs:
+        w, h = width * s, height * s
+        im = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(im)
+        r = h // 2
+        draw.rounded_rectangle((0, 0, w - 1, h - 1), radius=r, fill=_CR_TRACK_BG)
+        clamped = max(0.0, min(1.0, float(ratio)))
+        if clamped > 0:
+            fw = max(h, int(round(w * clamped)))
+            draw.rounded_rectangle((0, 0, min(fw, w) - 1, h - 1), radius=r, fill=fill_rgba)
+        for idx in range(1, ticks):
+            tx_pos = int(round(w * idx / ticks))
+            tcol = (255, 255, 255, 165) if (idx / ticks) <= clamped else (255, 255, 255, 92)
+            draw.rectangle((tx_pos, 2 * s, tx_pos + s - 1, h - 2 * s - 1), fill=tcol)
+        result[key] = im.resize((width, height), Image.Resampling.LANCZOS)
+    return result
+
+
+async def _load_cr_md_table(ctx: SekaiHandlerContext, name: str, *, optional: bool = False):
+    """读取单张 MasterData 表；失败时在线程池回退本地缓存文件，可选表容错返回 None。"""
+    try:
+        return await ctx.md.get(name)
+    except Exception as exc:
+        local_path = pjoin(MASTER_DB_CACHE_DIR, ctx.region, f"{name}.json")
+        if os.path.exists(local_path):
+            logger.warning(f"获取 MasterData [{ctx.region}.{name}] 失败，回退到本地文件: {get_exc_desc(exc)}")
+            try:
+                return await run_local_io(load_json, local_path)
+            except Exception as fb_exc:
+                if optional:
+                    logger.warning(f"回退读取可选 MasterData [{ctx.region}.{name}] 失败，跳过该项: {get_exc_desc(fb_exc)}")
+                    return None
+                raise fb_exc
+        if optional:
+            logger.debug(f"跳过可选 MasterData [{ctx.region}.{name}]: {get_exc_desc(exc)}")
+            return None
+        raise exc
+
+
+async def _prepare_cr_overview_masterdata(ctx: SekaiHandlerContext) -> dict:
+    """并发预取 /cr任务 总览所需的必选与可选余量 MasterData 表。"""
+    required_names = (
+        "characterMissionV2s",
+        "characterMissionV2ParameterGroups",
+        "gameCharacters",
+        "levels",
+    )
+    optional_names = (
+        "cards",
+        "cardEpisodes",
+        "areaItemLevels",
+        "musicVocals",
+        "actionSets",
+        "gameCharacterUnits",
+        "mysekaiGameCharacterUnitGroups",
+        "mysekaiCharacterTalks",
+        "mysekaiCharacterTalkConditions",
+        "mysekaiCharacterTalkConditionGroups",
+    )
+    tasks = [
+        *(_load_cr_md_table(ctx, name, optional=False) for name in required_names),
+        *(_load_cr_md_table(ctx, name, optional=True) for name in optional_names),
+    ]
+    values = await asyncio.gather(*tasks)
+    all_names = required_names + optional_names
+    return dict(zip(all_names, values))
 
 
 async def compose_character_rank_mission_overview_image(
@@ -4009,82 +4559,48 @@ async def compose_character_rank_mission_overview_image(
     profile: dict,
     err_msg: str,
     cid: int,
+    *,
+    md_bundle: dict | None = None,
+    avatar_info: PlayerAvatarInfo | None = None,
+    bg: Any = None,
 ) -> Image.Image:
-    async def get_masterdata_with_local_fallback(name: str):
-        try:
-            return await ctx.md.get(name)
-        except Exception as e:
-            local_path = pjoin(MASTER_DB_CACHE_DIR, ctx.region, f"{name}.json")
-            if os.path.exists(local_path):
-                logger.warning(
-                    f"获取 MasterData [{ctx.region}.{name}] 失败，回退到本地文件: {get_exc_desc(e)}"
-                )
-                return load_json(local_path)
-            raise e
+    """绘制单角色等级任务总览图，结合 Suite 数据展示可推进任务余量。"""
+    md = md_bundle if md_bundle is not None else await _prepare_cr_overview_masterdata(ctx)
+    master_missions = md["characterMissionV2s"]
+    parameter_groups = md["characterMissionV2ParameterGroups"]
+    game_characters = md["gameCharacters"]
+    levels_all = md["levels"]
 
-    master_missions = await get_masterdata_with_local_fallback("characterMissionV2s")
-    parameter_groups = await get_masterdata_with_local_fallback("characterMissionV2ParameterGroups")
+    pg_index = _cr_cached_index(
+        ctx.region,
+        "cr_pg_index",
+        (parameter_groups,),
+        lambda: _build_cr_pg_index(parameter_groups),
+    )
+    pg_seq_requirements = pg_index["seq_req"]
+    pg_seq_rules = pg_index["seq_rules"]
+    pg_max_requirement = pg_index["max_req"]
+    pg_seq_exp = pg_index["seq_exp"]
 
-    pg_seq_requirements: dict[int, list[tuple[int, int]]] = {}
-    pg_seq_req_exp: dict[int, list[tuple[int, int, int]]] = {}
-    pg_max_requirement: dict[int, int] = {}
-    pg_seq_exp: dict[tuple[int, int], int] = {}
-    for item in parameter_groups:
-        pgid = item["id"]
-        pg_seq_requirements.setdefault(pgid, []).append((item["seq"], item["requirement"]))
-        pg_seq_req_exp.setdefault(pgid, []).append((item["seq"], item["requirement"], int(item.get("exp", 0))))
-        pg_max_requirement[pgid] = max(pg_max_requirement.get(pgid, 0), item["requirement"])
-        pg_seq_exp[(pgid, item["seq"])] = int(item.get("exp", 0))
-    for items in pg_seq_requirements.values():
-        items.sort(key=lambda x: x[0])
-    for items in pg_seq_req_exp.values():
-        items.sort(key=lambda x: x[0])
-
-    def get_ex_round_requirement(pgid: int, round_no: int) -> int:
-        req = 0
-        for seq, requirement in pg_seq_requirements.get(pgid, []):
-            if seq > round_no:
-                break
-            req = requirement
-        return req
-
-    def get_ex_round_exp(pgid: int, round_no: int) -> int:
-        exp = 0
-        for seq, _, seq_exp in pg_seq_req_exp.get(pgid, []):
-            if seq > round_no:
-                break
-            exp = seq_exp
-        return exp
-
-    def calc_ex_round_and_progress(total: int, pgid: int) -> tuple[int, int, int]:
-        total = max(0, int(total))
-        round_no = 1
-        while True:
-            req = get_ex_round_requirement(pgid, round_no)
-            if req <= 0 or total < req:
-                return round_no, total, req
-            total -= req
-            round_no += 1
-
-    def calc_ex_exp_limit_30_rounds(pgid: int) -> int:
-        return sum(get_ex_round_requirement(pgid, i) for i in range(1, 31))
-
-    char_missions = [m for m in master_missions if m.get("characterId") == cid]
-    char_missions.sort(key=lambda x: x["id"])
+    char_missions = [m for m in master_missions if int(m.get("characterId", 0)) == cid]
+    char_missions.sort(key=lambda x: int(x["id"]))
     assert_and_reply(char_missions, f"找不到角色ID={cid}的任务数据")
 
-    chara = await ctx.md.game_characters.find_by_id(cid)
+    chara = next((c for c in game_characters if int(c.get("id", 0)) == cid), None)
     chara_name = (
         f"{chara.get('firstName', '')}{chara.get('givenName', '')}"
         if chara else (get_character_first_nickname(cid) or str(cid))
     )
+    short_nick = get_character_first_nickname(cid) or chara_name
 
-    user_v2s = [item for item in (profile.get("userCharacterMissionV2s", []) or []) if item.get("characterId") == cid]
-    user_statuses = [item for item in (profile.get("userCharacterMissionV2Statuses", []) or []) if item.get("characterId") == cid]
+    user_v2s = [item for item in (profile.get("userCharacterMissionV2s") or []) if item.get("characterId") == cid]
+    user_statuses = [item for item in (profile.get("userCharacterMissionV2Statuses") or []) if item.get("characterId") == cid]
     user_items = [*user_v2s, *user_statuses]
 
-    char_levels = await ctx.md.levels.find_by("levelType", "character", mode="all")
-    char_levels = sorted(char_levels, key=lambda x: x["level"])
+    char_levels = sorted(
+        (x for x in levels_all if x.get("levelType") == "character"),
+        key=lambda x: int(x["level"]),
+    )
     char_level_total_exp = {int(x["level"]): int(x["totalExp"]) for x in char_levels}
 
     user_char = find_by(profile.get("userCharacters", []), "characterId", cid)
@@ -4096,24 +4612,36 @@ async def compose_character_rank_mission_overview_image(
     else:
         cur_exp = max(0, cur_total_exp - char_level_total_exp.get(cur_lv, 0))
 
+    ex_pgids = {
+        int(m["parameterGroupId"])
+        for m in char_missions
+        if m.get("characterMissionType") in CHAR_MISSION_EX_TYPES
+    }
     pending_exp = 0
     for s in user_statuses:
         if s.get("missionStatus") != "achieved":
             continue
         pgid = int(s.get("parameterGroupId", 0))
         seq = int(s.get("seq", 0))
-        pending_exp += pg_seq_exp.get((pgid, seq), 0)
+        exp_val = pg_seq_exp.get((pgid, seq))
+        if exp_val is None and pgid in ex_pgids:
+            _, exp_val, _ = _get_ex_round_rule(pg_seq_rules, pgid, seq)
+        pending_exp += exp_val or 0
 
     final_total_exp = cur_total_exp + pending_exp
     final_lv = 1
     final_lv_total = 0
     for lv_item in char_levels:
-        if lv_item["totalExp"] <= final_total_exp:
+        if int(lv_item["totalExp"]) <= final_total_exp:
             final_lv = int(lv_item["level"])
             final_lv_total = int(lv_item["totalExp"])
         else:
             break
     final_exp = final_total_exp - final_lv_total
+
+    header_status = _resolve_cr_header_status(
+        cur_lv, cur_exp, cur_total_exp, pending_exp, final_lv, final_exp, char_level_total_exp,
+    )
 
     user_by_mission: dict[int, dict[str, int]] = {}
     user_by_type_progress: dict[str, int] = {}
@@ -4125,202 +4653,379 @@ async def compose_character_rank_mission_overview_image(
                 cur["progress"] = max(cur["progress"], int(item["progress"]))
             if item.get("seq") is not None:
                 cur["seq"] = max(cur["seq"], int(item["seq"]))
-
-        mission_type = item.get("characterMissionType")
+        m_type = item.get("characterMissionType")
         progress = item.get("progress")
-        if mission_type and progress is not None:
-            user_by_type_progress[mission_type] = max(user_by_type_progress.get(mission_type, 0), int(progress))
+        if m_type and progress is not None:
+            user_by_type_progress[m_type] = max(user_by_type_progress.get(m_type, 0), int(progress))
 
-    ex_received_max_seq: dict[int, int] = {}
+    ex_received_max_seq_by_mission: dict[int, int] = {}
+    ex_received_max_seq_by_pg: dict[int, int] = {}
     for item in user_statuses:
-        mission_id = item.get("missionId")
         seq = item.get("seq")
-        if mission_id is None or seq is None:
+        if seq is None:
             continue
-        ex_received_max_seq[int(mission_id)] = max(ex_received_max_seq.get(int(mission_id), 0), int(seq))
+        seq_i = int(seq)
+        mission_id = item.get("missionId")
+        if mission_id is not None:
+            mid = int(mission_id)
+            ex_received_max_seq_by_mission[mid] = max(ex_received_max_seq_by_mission.get(mid, 0), seq_i)
+        pg_val = item.get("parameterGroupId")
+        if pg_val is not None:
+            pg_i = int(pg_val)
+            ex_received_max_seq_by_pg[pg_i] = max(ex_received_max_seq_by_pg.get(pg_i, 0), seq_i)
 
-    def get_ex_cleared_total(pgid: int, max_seq: int) -> int:
-        if max_seq <= 0:
-            return 0
-        return sum(get_ex_round_requirement(pgid, i) for i in range(1, max_seq + 1))
+    # 利用衍生缓存索引执行轻量 Suite 余量核验（热态耗时 < 0.5 ms）。
+    ref_time_ms = to_unix_millis(profile.get("upload_time")) or int(datetime.now().timestamp() * 1000)
+    cards_idx = (
+        _cr_cached_index(ctx.region, "cr_cards", (md["cards"], md["cardEpisodes"]), lambda: _build_cr_cards_index(md["cards"], md["cardEpisodes"]))
+        if md.get("cards") is not None and md.get("cardEpisodes") is not None else None
+    )
+    area_idx = (
+        _cr_cached_index(ctx.region, "cr_area_items", (md["areaItemLevels"],), lambda: _build_cr_area_items_index(md["areaItemLevels"]))
+        if md.get("areaItemLevels") is not None else None
+    )
+    anvo_idx = (
+        _cr_cached_index(ctx.region, "cr_anvo", (md["musicVocals"],), lambda: _build_cr_anvo_index(md["musicVocals"]))
+        if md.get("musicVocals") is not None else None
+    )
+    action_idx = (
+        _cr_cached_index(ctx.region, "cr_action_sets", (md["actionSets"],), lambda: _build_cr_action_sets_index(md["actionSets"]))
+        if md.get("actionSets") is not None else None
+    )
+    ms_talk_tables = (
+        md.get("gameCharacterUnits"),
+        md.get("mysekaiGameCharacterUnitGroups"),
+        md.get("mysekaiCharacterTalks"),
+        md.get("mysekaiCharacterTalkConditions"),
+        md.get("mysekaiCharacterTalkConditionGroups"),
+    )
+    ms_talk_idx = (
+        _cr_cached_index(ctx.region, "cr_ms_talks", ms_talk_tables, lambda: _build_cr_mysekai_talks_index(*ms_talk_tables))
+        if all(t is not None for t in ms_talk_tables) else None
+    )
+    headroom_map = _compute_cr_mission_headroom(
+        profile,
+        cid,
+        ref_time_ms=ref_time_ms,
+        cards_index=cards_idx,
+        area_items_index=area_idx,
+        anvo_index=anvo_idx,
+        action_sets_index=action_idx,
+        mysekai_talks_index=ms_talk_idx,
+        mission_progress=user_by_type_progress,
+    )
 
-    mission_rows = []
+    by_type: dict[str, dict] = {}
+    shortcuts_pool: list[tuple[tuple, str, str, str, str]] = []
     for mission in char_missions:
         mission_id = int(mission["id"])
-        mission_type = mission["characterMissionType"]
+        m_type = mission["characterMissionType"]
         pgid = int(mission["parameterGroupId"])
-        is_ex = mission_type in CHAR_MISSION_EX_TYPES
+        is_ex = m_type in CHAR_MISSION_EX_TYPES
 
-        current = 0
         if is_ex:
-            progress_raw = user_by_type_progress.get(mission_type, 0)
-            received_seq = ex_received_max_seq.get(mission_id, 0)
-            cleared_total = get_ex_cleared_total(pgid, received_seq)
+            progress_raw = user_by_type_progress.get(m_type, 0)
+            received_seq = max(
+                ex_received_max_seq_by_mission.get(mission_id, 0),
+                ex_received_max_seq_by_pg.get(pgid, 0),
+            )
+            cleared_total = sum(_get_ex_round_rule(pg_seq_rules, pgid, i)[0] for i in range(1, received_seq + 1))
             if progress_raw > 0:
-                if progress_raw < cleared_total:
-                    current = cleared_total + progress_raw
-                else:
-                    current = progress_raw
+                current = cleared_total + progress_raw if progress_raw < cleared_total else progress_raw
             else:
                 current = cleared_total
-        else:
-            if mission_type in user_by_type_progress:
-                current = user_by_type_progress[mission_type]
-            elif mission_id in user_by_mission and user_by_mission[mission_id]["progress"] > 0:
-                current = user_by_mission[mission_id]["progress"]
-            elif mission_id in user_by_mission and user_by_mission[mission_id]["seq"] > 0:
-                current = _get_pg_requirement_by_seq(pg_seq_requirements, pgid, user_by_mission[mission_id]["seq"])
+            round_no, in_round, round_need, round_exp, round_qty = _calc_ex_round_and_progress(pg_seq_rules, current, pgid)
+            by_type[m_type] = {
+                "mission_id": mission_id,
+                "mission_type": m_type,
+                "current": current,
+                "round_no": round_no,
+                "in_round": in_round,
+                "round_need": round_need,
+                "round_exp": round_exp,
+                "round_qty": round_qty,
+                "ratio": min(in_round / max(round_need, 1), 1.0),
+            }
+            continue
 
-        finite_upper = pg_max_requirement.get(pgid, 0)
-        upper = None if is_ex else finite_upper
-        ratio_upper = finite_upper if finite_upper > 0 else max(current, 1)
-        ratio = 0.0 if ratio_upper <= 0 else min(current / ratio_upper, 1.0)
+        current = 0
+        if m_type in user_by_type_progress:
+            current = user_by_type_progress[m_type]
+        elif mission_id in user_by_mission and user_by_mission[mission_id]["progress"] > 0:
+            current = user_by_mission[mission_id]["progress"]
+        elif mission_id in user_by_mission and user_by_mission[mission_id]["seq"] > 0:
+            current = _get_pg_requirement_by_seq(pg_seq_requirements, pgid, user_by_mission[mission_id]["seq"])
+
+        upper = pg_max_requirement.get(pgid, 0)
+        ratio = 0.0 if upper <= 0 else min(current / upper, 1.0)
         next_need = None
         next_exp = None
-        if is_ex:
-            round_no, in_round_progress, round_need = calc_ex_round_and_progress(current, pgid)
-            if round_need > 0:
-                next_need = current + max(round_need - in_round_progress, 0)
-                next_exp = get_ex_round_exp(pgid, round_no)
-        else:
-            for _, req, seq_exp in pg_seq_req_exp.get(pgid, []):
-                if req > current:
-                    next_need = req
-                    next_exp = seq_exp
-                    break
+        for _, req, seq_exp, _ in pg_seq_rules.get(pgid, ()):
+            if req > current:
+                next_need = req
+                next_exp = seq_exp
+                break
 
-        mission_rows.append({
+        gap = (next_need - current) if next_need is not None else None
+        avail = headroom_map.get(m_type)
+        tag_txt, tag_kind, act_txt, proof_txt, cost_tier = _resolve_cr_headroom_tag(m_type, avail, gap)
+        title = _char_mission_short_name(m_type)
+        unit_word = _char_mission_unit_word(m_type)
+
+        by_type[m_type] = {
             "mission_id": mission_id,
-            "mission_type": mission_type,
-            "title": _char_mission_short_name(mission_type),
-            "is_achievement": bool(mission.get("isAchievementMission", False)),
-            "is_ex": is_ex,
+            "mission_type": m_type,
+            "title": title,
+            "unit_word": unit_word,
             "current": current,
             "upper": upper,
             "ratio": ratio,
             "next_need": next_need,
             "next_exp": next_exp,
-        })
+            "gap": gap,
+            "tag_txt": tag_txt,
+            "tag_kind": tag_kind,
+        }
+        if tag_kind == "ready" and act_txt and proof_txt and gap is not None:
+            exp_val = max(int(next_exp or 1), 1)
+            rank_key = (cost_tier, gap / exp_val, gap, -exp_val, mission_id)
+            shortcuts_pool.append((rank_key, title, act_txt, f"奖励 +{next_exp or 0} EXP", proof_txt))
 
-    by_type = {item["mission_type"]: item for item in mission_rows}
+    shortcuts_pool.sort(key=lambda x: x[0])
+    shortcuts = [(t, a, g, p) for _, t, a, g, p in shortcuts_pool[:4]]
 
-    basic_rows = [item for item in mission_rows if not item["is_achievement"]]
-    basic_order = [
-        "collect_member",
-        "collect_stamp",
-        "collect_costume_3d",
-        "collect_character_archive_voice",
-        "collect_another_vocal",
-        "read_mysekai_fixture_unique_character_talk",
-        "read_area_talk",
+    # 组织固定 3 个常规任务组，并为未来新增的未知任务类型保留安全兜底分组。
+    assigned_types = set(CHAR_MISSION_EX_TYPES) | set(CHAR_MISSION_EX_BASE_TYPES)
+    render_groups: list[tuple[str, list[dict]]] = []
+    for grp_title, grp_types in CHAR_MISSION_GROUP_SPECS:
+        rows = [by_type[mt] for mt in grp_types if mt in by_type]
+        assigned_types.update(grp_types)
+        if rows:
+            render_groups.append((grp_title, rows))
+    extra_rows = [
+        item for mt, item in sorted(by_type.items(), key=lambda kv: kv[1]["mission_id"])
+        if mt not in assigned_types
     ]
-    basic_order_idx = {name: i for i, name in enumerate(basic_order)}
-    basic_rows.sort(key=lambda x: (basic_order_idx.get(x["mission_type"], 10**9), x["mission_id"]))
-    ach_rows = [
-        item for item in mission_rows
-        if item["is_achievement"]
-        and item["mission_type"] not in CHAR_MISSION_EX_TYPES
-        and item["mission_type"] not in CHAR_MISSION_EX_BASE_TYPES
+    if extra_rows:
+        render_groups.append(("其他任务", extra_rows))
+
+    # 汇总全部进度条规格并在工作线程一次性渲染，避免主事件循环重复创建 PIL 位图。
+    col_w = (_CR_INNER_W - 14) // 2
+    bar_w = col_w - 28
+    bar_specs: list[tuple[str, float, int, int, tuple[int, int, int, int], int]] = [
+        ("header", header_status["bar_ratio"], _CR_INNER_W, 10, _CR_COL_VIOLET_BAR, 10),
     ]
+    for _, rows in render_groups:
+        for row in rows:
+            bar_specs.append((row["mission_type"], row["ratio"], bar_w, 9, _cr_progress_ramp_color(row["ratio"]), 5))
+    for base_t, ex_t in (("play_live", "play_live_ex"), ("waiting_room", "waiting_room_ex")):
+        if base_t in by_type:
+            b = by_type[base_t]
+            bar_specs.append((base_t, b["ratio"], bar_w, 9, _cr_progress_ramp_color(b["ratio"]), 5))
+        if ex_t in by_type:
+            e = by_type[ex_t]
+            bar_specs.append((ex_t, e["ratio"], bar_w, 7, _CR_COL_VIOLET_BAR, 5))
 
-    header_style = TextStyle(font=DEFAULT_BOLD_FONT, size=24, color=(25, 25, 25, 255))
-    sub_header_style = TextStyle(font=DEFAULT_BOLD_FONT, size=20, color=(35, 35, 35, 255))
-    card_w = 520
-    card_sep = 16
+    bars = await run_in_pool_until_complete(_render_cr_ticked_bars, bar_specs)
+    chara_icon = get_chara_icon_by_chara_id(cid)
 
-    with Canvas(bg=SEKAI_BLUE_BG).set_padding(BG_PADDING) as canvas:
-        with VSplit().set_content_align('lt').set_item_align('lt').set_sep(16):
-            await get_detailed_profile_card(ctx, profile, err_msg)
+    def _tx(size: int = 15, bold: bool = False, color=_CR_INK_1) -> TextStyle:
+        return TextStyle(font=DEFAULT_BOLD_FONT if bold else DEFAULT_FONT, size=size, color=color)
 
-            with VSplit().set_content_align('l').set_item_align('l').set_sep(8).set_item_bg(roundrect_bg()):
-                TextBox(
-                    "各任务上限为MasterData中所规定的上限，并不一定是当前已实装资源总数",
-                    TextStyle(font=DEFAULT_BOLD_FONT, size=18, color=(0, 0, 0)),
-                    use_real_line_count=True,
-                ).set_padding(12)
+    def _otext(text: str, size: int = 15, bold: bool = False, color=_CR_INK_1) -> TextBox:
+        return TextBox(text, _tx(size, bold, color), overflow="clip", optical_center=True).set_padding(0).set_omit_parent_bg(True)
 
-            with VSplit().set_bg(roundrect_bg()).set_padding(16).set_sep(12).set_content_align('lt').set_item_align('lt'):
-                with HSplit().set_content_align('c').set_item_align('c').set_sep(12):
-                    ImageBox(get_chara_icon_by_chara_id(cid), size=(48, 48))
-                    TextBox(
-                        f"{chara_name} 当前Lv.{cur_lv} EXP×{cur_exp} + 未领取EXP×{pending_exp} = 总计Lv.{final_lv} EXP×{final_exp}",
-                        header_style,
-                        use_real_line_count=True,
-                    )
+    def _soft_tag(label: str, fg: tuple, bg_rgba: tuple, font_size: int = 12, pad=(8, 2)):
+        return _otext(label, font_size, True, fg).set_padding(pad).set_bg(RoundRectBg(bg_rgba, 6))
 
-            with VSplit().set_bg(roundrect_bg()).set_padding(16).set_sep(12).set_content_align('lt').set_item_align('lt'):
-                TextBox("基本任务", sub_header_style)
-                for i in range(0, len(basic_rows), 2):
-                    left = basic_rows[i]
-                    right = basic_rows[i + 1] if i + 1 < len(basic_rows) else None
-                    with HSplit().set_content_align('lt').set_item_align('lt').set_sep(card_sep):
-                        _build_single_mission_card(
-                            left["title"], left["current"], left["upper"], left["ratio"], card_w,
-                            next_need=left.get("next_need"), next_exp=left.get("next_exp"),
-                        )
-                        if right:
-                            _build_single_mission_card(
-                                right["title"], right["current"], right["upper"], right["ratio"], card_w,
-                                next_need=right.get("next_need"), next_exp=right.get("next_exp"),
-                            )
+    def _lr_row(width: int, left_fn, right_fn, row_h: int = 22):
+        with Frame().set_size((width, row_h)).set_content_align("l"):
+            with HSplit().set_h(row_h).set_sep(6).set_item_align("c").set_content_align("l"):
+                left_fn()
+            with HSplit().set_size((width, row_h)).set_sep(6).set_item_align("c").set_content_align("r"):
+                right_fn()
+
+    def _section_header(title: str, right_text: str = ""):
+        row_h = 28
+        with Frame().set_size((_CR_INNER_W, row_h)).set_content_align("l"):
+            with HSplit().set_h(row_h).set_sep(10).set_item_align("c").set_content_align("l"):
+                _otext(title, 20, True, _CR_INK_1)
+            if right_text:
+                with HSplit().set_size((_CR_INNER_W, row_h)).set_item_align("c").set_content_align("r"):
+                    _otext(right_text, 13, False, _CR_INK_2)
+
+    def _draw_mission_card(item: dict):
+        is_max = item["next_need"] is None
+        is_ready = (item["tag_kind"] == "ready") and not is_max
+        card_bg = _CR_CARD_BG_GREEN if is_max else (_CR_CARD_BG_EMPHASIS if is_ready else _CR_CARD_BG)
+        uw = item["unit_word"]
+
+        def draw_left():
+            _otext(item["title"], 15, True, _CR_INK_1)
+            if not is_max and item["tag_txt"]:
+                if item["tag_kind"] == "ready":
+                    _soft_tag(item["tag_txt"], _CR_COL_JADE, _CR_TAG_OK_BG, 11, (7, 2))
+                else:
+                    _soft_tag(item["tag_txt"], _CR_COL_ROSE, _CR_TAG_ROSE_BG, 11, (7, 2))
+
+        def draw_right():
+            if is_max:
+                _soft_tag("已满档", _CR_COL_JADE, _CR_TAG_OK_BG, 12, (8, 2))
+                return
+            gap_str = f"还差 {item['gap']:,} {uw}"
+            if is_ready:
+                _soft_tag(gap_str, _CR_COL_BLUE, _CR_TAG_BLUE_BG, 12, (8, 2))
+            else:
+                _otext(gap_str, 13, False, _CR_INK_2)
+
+        def draw_bottom_left():
+            upper = item["upper"]
+            pct = (min(item["current"] / upper, 1.0) * 100.0) if upper > 0 else 0.0
+            _otext(f"{item['current']:,} / {upper:,} ({pct:.1f}%)", 12, False, _CR_INK_2)
+
+        def draw_bottom_right():
+            if is_max:
+                _otext("已达全部档位上限", 12, False, _CR_COL_JADE)
+            else:
+                exp_s = "?" if item["next_exp"] is None else str(item["next_exp"])
+                _otext(f"下一档 {item['next_need']:,} {uw}（+{exp_s} EXP）", 12, False, _CR_INK_3)
+
+        with VSplit().set_w(col_w).set_padding((14, 10)).set_sep(7).set_bg(RoundRectBg(card_bg, 10)).set_item_align("l"):
+            _lr_row(bar_w, draw_left, draw_right, row_h=22)
+            ImageBox(bars[item["mission_type"]], size=(bar_w, 9))
+            _lr_row(bar_w, draw_bottom_left, draw_bottom_right, row_h=17)
+
+    canvas_bg = bg if bg is not None else SEKAI_BLUE_BG
+    with Canvas(bg=canvas_bg).set_padding(BG_PADDING) as canvas:
+        with VSplit().set_w(_CR_PANEL_W).set_sep(14).set_content_align("lt").set_item_align("lt"):
+            await get_detailed_profile_card(ctx, profile, err_msg, avatar_info=avatar_info)
+
+            # 顶部角色等级总览 + 已核验可直接推进建议（无推进项时自动收起）
+            with VSplit().set_w(_CR_PANEL_W).set_padding((22, 16)).set_sep(12).set_bg(roundrect_bg()).set_item_align("l"):
+                with Frame().set_size((_CR_INNER_W, 40)).set_content_align("l"):
+                    with HSplit().set_h(40).set_sep(12).set_item_align("c").set_content_align("l"):
+                        ImageBox(chara_icon, size=(38, 38), use_alphablend=True)
+                        _otext(f"{chara_name}  角色等级任务", 21, True, _CR_INK_1)
+                        _soft_tag(f"Lv.{cur_lv}", _CR_COL_VIOLET, _CR_TAG_VIOLET_BG, 14, (10, 3))
+                        if header_status["after_lv_badge"]:
+                            _soft_tag(header_status["after_lv_badge"], _CR_COL_JADE, _CR_TAG_OK_BG, 13, (9, 3))
+                    with HSplit().set_size((_CR_INNER_W, 40)).set_sep(12).set_item_align("c").set_content_align("r"):
+                        _otext(header_status["exp_text"], 14, True, _CR_INK_2)
+                        if header_status["status_ok"]:
+                            _soft_tag(header_status["status_badge"], _CR_COL_JADE, _CR_TAG_OK_BG, 13, (10, 3))
                         else:
-                            Spacer(w=card_w, h=1)
+                            _soft_tag(header_status["status_badge"], _CR_COL_BLUE, _CR_TAG_BLUE_BG, 13, (10, 3))
 
-            with VSplit().set_bg(roundrect_bg()).set_padding(16).set_sep(12).set_content_align('lt').set_item_align('lt'):
-                TextBox("成就", sub_header_style)
+                ImageBox(bars["header"], size=(_CR_INNER_W, 10))
 
-                play_live = by_type.get("play_live", {"current": 0, "upper": 0, "ratio": 0})
-                play_live_ex = by_type.get("play_live_ex", {"current": 0, "upper": None, "ratio": 0})
-                waiting_room = by_type.get("waiting_room", {"current": 0, "upper": 0, "ratio": 0})
-                waiting_room_ex = by_type.get("waiting_room_ex", {"current": 0, "upper": None, "ratio": 0})
-
-                play_live_ex_total = play_live_ex["current"]
-                waiting_room_ex_total = waiting_room_ex["current"]
-                play_live_ex_limit = calc_ex_exp_limit_30_rounds(101)
-                waiting_room_ex_limit = calc_ex_exp_limit_30_rounds(102)
-                play_live_ex_ratio = min(play_live_ex_total / max(play_live_ex_limit, 1), 1.0)
-                waiting_room_ex_ratio = min(waiting_room_ex_total / max(waiting_room_ex_limit, 1), 1.0)
-
-                play_live_round, _, _ = calc_ex_round_and_progress(play_live_ex_total, 101)
-                waiting_room_round, _, _ = calc_ex_round_and_progress(waiting_room_ex_total, 102)
-
-                with HSplit().set_content_align('lt').set_item_align('lt').set_sep(card_sep):
-                    _build_dual_mission_card(
-                        "队长次数",
-                        play_live["current"], play_live["upper"], play_live["ratio"],
-                        play_live.get("next_need"), play_live.get("next_exp"),
-                        play_live_ex_total, play_live_ex_limit, play_live_ex_ratio,
-                        play_live_ex.get("next_need"), play_live_ex.get("next_exp"),
-                        card_w,
-                        f"EX {play_live_round} 回目",
+                if shortcuts:
+                    _lr_row(
+                        _CR_INNER_W,
+                        lambda: _otext("当前可直接推进", 15, True, _CR_INK_1),
+                        lambda: _otext("按当前持有卡牌、区域道具与已解锁对话余量筛选", 12, False, _CR_INK_2),
+                        row_h=20,
                     )
-                    _build_dual_mission_card(
-                        "休息室次数",
-                        waiting_room["current"], waiting_room["upper"], waiting_room["ratio"],
-                        waiting_room.get("next_need"), waiting_room.get("next_exp"),
-                        waiting_room_ex_total, waiting_room_ex_limit, waiting_room_ex_ratio,
-                        waiting_room_ex.get("next_need"), waiting_room_ex.get("next_exp"),
-                        card_w,
-                        f"EX {waiting_room_round} 回目",
+                    n_sc = len(shortcuts)
+                    sc_cols = max(n_sc, 2)
+                    sw = (_CR_INNER_W - 12 * (sc_cols - 1)) // sc_cols
+                    with HSplit().set_w(_CR_INNER_W).set_sep(12).set_item_align("t").set_content_align("l"):
+                        for sc_name, act_txt, gain_txt, proof_txt in shortcuts:
+                            with VSplit().set_w(sw).set_padding((13, 10)).set_sep(5).set_bg(RoundRectBg(_CR_CARD_BG_BLUE, 10)).set_item_align("l"):
+                                _otext(sc_name, 14, True, _CR_INK_1)
+                                _lr_row(
+                                    sw - 26,
+                                    lambda a=act_txt: _otext(a, 13, True, _CR_COL_BLUE),
+                                    lambda gn=gain_txt: _otext(gn, 13, True, _CR_COL_JADE),
+                                    row_h=18,
+                                )
+                                _otext(proof_txt, 12, False, _CR_INK_3)
+
+            # 常规任务分组（每组独立单层毛玻璃面板，2 列等宽网格）
+            for grp_title, grp_rows in render_groups:
+                ready_cnt = sum(1 for r in grp_rows if r["tag_kind"] == "ready" and r["next_need"] is not None)
+                right_summary = (
+                    f"共 {len(grp_rows)} 项   当前可直接升档 {ready_cnt} 项"
+                    if ready_cnt > 0 else f"共 {len(grp_rows)} 项"
+                )
+                with VSplit().set_w(_CR_PANEL_W).set_padding((22, 16)).set_sep(10).set_bg(roundrect_bg()).set_item_align("l"):
+                    _section_header(grp_title, right_summary)
+                    with Grid(col_count=2).set_sep(14, 10):
+                        for item in grp_rows:
+                            _draw_mission_card(item)
+                        if len(grp_rows) % 2 == 1:
+                            Spacer(w=col_w, h=1)
+
+            # 队长与休息室（含 EX 无限回目次进度条）
+            ex_pairs = [
+                (by_type[bt], by_type.get(et))
+                for bt, et in (("play_live", "play_live_ex"), ("waiting_room", "waiting_room_ex"))
+                if bt in by_type
+            ]
+            if ex_pairs:
+                with VSplit().set_w(_CR_PANEL_W).set_padding((22, 16)).set_sep(10).set_bg(roundrect_bg()).set_item_align("l"):
+                    _section_header("队长与休息室", f"共 {len(ex_pairs)} 项   含 EX 无限回目")
+                    with HSplit().set_w(_CR_INNER_W).set_sep(14).set_item_align("t").set_content_align("l"):
+                        for base_item, ex_item in ex_pairs:
+                            is_base_max = base_item["next_need"] is None
+                            uw = base_item["unit_word"]
+                            with VSplit().set_w(col_w).set_padding((14, 11)).set_sep(7).set_bg(RoundRectBg(_CR_CARD_BG, 10)).set_item_align("l"):
+                                _lr_row(
+                                    bar_w,
+                                    lambda t=base_item["title"]: _otext(t, 15, True, _CR_INK_1),
+                                    lambda b=base_item, mx=is_base_max, u=uw: (
+                                        _soft_tag("已满档", _CR_COL_JADE, _CR_TAG_OK_BG, 12, (8, 2))
+                                        if mx else _otext(f"还差 {b['gap']:,} {u}", 13, False, _CR_INK_2)
+                                    ),
+                                    row_h=20,
+                                )
+                                ImageBox(bars[base_item["mission_type"]], size=(bar_w, 9))
+                                _lr_row(
+                                    bar_w,
+                                    lambda b=base_item: _otext(
+                                        f"{b['current']:,} / {b['upper']:,} ({(min(b['current']/b['upper'], 1.0)*100.0) if b['upper'] > 0 else 0.0:.1f}%)",
+                                        12, False, _CR_INK_2,
+                                    ),
+                                    lambda b=base_item, mx=is_base_max, u=uw: (
+                                        _otext("已达全部档位上限", 12, False, _CR_COL_JADE)
+                                        if mx else _otext(f"下一档 {b['next_need']:,} {u}（+{b['next_exp'] or 0} EXP）", 12, False, _CR_INK_3)
+                                    ),
+                                    row_h=17,
+                                )
+                                if ex_item is not None:
+                                    Spacer(w=1, h=2)
+                                    ex_rem = max(0, ex_item["round_need"] - ex_item["in_round"])
+                                    if ex_item["round_exp"] > 0:
+                                        ex_goal_txt = f"本轮目标 {ex_item['round_need']:,} {uw}（+{ex_item['round_exp']} EXP）"
+                                    elif ex_item["round_qty"] > 0:
+                                        ex_goal_txt = f"本轮目标 {ex_item['round_need']:,} {uw}（+{ex_item['round_qty']} 水晶）"
+                                    else:
+                                        ex_goal_txt = f"本轮目标 {ex_item['round_need']:,} {uw}"
+                                    _lr_row(
+                                        bar_w,
+                                        lambda rno=ex_item["round_no"]: (
+                                            _otext("EX 任务", 13, True, _CR_INK_2),
+                                            _soft_tag(f"第 {rno} 回目", _CR_COL_VIOLET, _CR_TAG_VIOLET_BG, 11, (7, 1)),
+                                        ),
+                                        lambda rem=ex_rem, u=uw: _otext(f"本轮还差 {rem:,} {u}", 12, False, _CR_INK_2),
+                                        row_h=20,
+                                    )
+                                    ImageBox(bars[ex_item["mission_type"]], size=(bar_w, 7))
+                                    _lr_row(
+                                        bar_w,
+                                        lambda e=ex_item, u=uw: _otext(f"本轮 {e['in_round']:,} / {e['round_need']:,} {u}", 12, False, _CR_INK_3),
+                                        lambda gtxt=ex_goal_txt: _otext(gtxt, 12, False, _CR_INK_3),
+                                        row_h=16,
+                                    )
+
+            # 底栏命令引导（左对齐紧凑单行）
+            with Frame().set_w(_CR_PANEL_W).set_padding((22, 12)).set_bg(roundrect_bg()):
+                with HSplit().set_size((_CR_INNER_W, 20)).set_item_align("c").set_content_align("l"):
+                    _otext(
+                        f"发送“/cr任务 {short_nick} all 服装”查看单任务全档位，发送“/cr任务 {short_nick} all 队长”查看 EX 全回目",
+                        13, False, _CR_INK_1,
                     )
 
-                for i in range(0, len(ach_rows), 2):
-                    left = ach_rows[i]
-                    right = ach_rows[i + 1] if i + 1 < len(ach_rows) else None
-                    with HSplit().set_content_align('lt').set_item_align('lt').set_sep(card_sep):
-                        _build_single_mission_card(
-                            left["title"], left["current"], left["upper"], left["ratio"], card_w,
-                            next_need=left.get("next_need"), next_exp=left.get("next_exp"),
-                        )
-                        if right:
-                            _build_single_mission_card(
-                                right["title"], right["current"], right["upper"], right["ratio"], card_w,
-                                next_need=right.get("next_need"), next_exp=right.get("next_exp"),
-                            )
-                        else:
-                            Spacer(w=card_w, h=1)
-
-    add_watermark(canvas)
+    add_watermark(canvas, get_redesigned_watermark())
     return await canvas.get_img()
 
 
@@ -4758,7 +5463,7 @@ async def _(ctx: SekaiHandlerContext):
 - `角色名`
   查询该角色的角色任务总览
 - `角色名 all 任务名`
-  查询该任务的全量档位、累计需求和累计EXP
+  查询该任务的全量档位、达成需求与累计EXP
 
 ## 说明
 
@@ -4775,9 +5480,10 @@ async def _(ctx: SekaiHandlerContext):
 - `前篇` `前编`
 - `后篇` `后编`
 - `anvo`
-- `单人家具` `单人道具`
-- `团家具`
-- `树花` `属性家具` `属性道具` `植物`
+- `单人道具` `单人家具`
+- `团体道具` `团家具`
+- `属性花树` `树花` `属性家具` `属性道具` `植物`
+- `心愿树` `大树` `想いの大樹`
 - `卡面` `图鉴` `成员`
 - `4星技能` `四星技能` `四星slv` `4星slv`
 - `低星技能` `低星slv`
@@ -4814,15 +5520,39 @@ async def _(ctx: SekaiHandlerContext):
             ))
         assert_and_reply(False, f"参数无法解析: {rest}\n{help_msg}")
 
-    profile, err_msg = await get_detailed_profile(
-        ctx,
-        ctx.user_id,
-        filter=get_detailed_profile_card_filter("userCharacterMissionV2s", "userCharacterMissionV2Statuses", "userCharacters"),
-        raise_exc=True,
+    # Suite 网络拉取与 MasterData 预取并发执行；可选余量字段用 strict=False，避免未开烤森账号报错。
+    cr_suite_filter = get_detailed_profile_card_filter(
+        "userCharacterMissionV2s",
+        "userCharacterMissionV2Statuses",
+        "userCharacters",
+        *_CR_OVERVIEW_OPTIONAL_SUITE_KEYS,
     )
+    profile_task = asyncio.create_task(
+        get_detailed_profile(
+            ctx,
+            ctx.user_id,
+            filter=cr_suite_filter,
+            raise_exc=True,
+            strict=False,
+        )
+    )
+    md_task = asyncio.create_task(_prepare_cr_overview_masterdata(ctx))
+    try:
+        profile, err_msg = await profile_task
+    except Exception:
+        md_task.cancel()
+        await asyncio.gather(md_task, return_exceptions=True)
+        raise
+    md_bundle = await md_task
+
+    missing = [key for key in _CR_OVERVIEW_REQUIRED_SUITE_KEYS if profile.get(key) is None]
+    if missing:
+        raise ReplyException(format_suite_missing_fields_error(ctx, profile, missing))
 
     return await ctx.asend_reply_msg(await get_image_cq(
-        await compose_character_rank_mission_overview_image(ctx, profile, err_msg, cid),
+        await compose_character_rank_mission_overview_image(
+            ctx, profile, err_msg, cid, md_bundle=md_bundle,
+        ),
         low_quality=True, quality=85, subsampling=2,
     ))
 
