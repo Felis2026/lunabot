@@ -23,6 +23,7 @@ from .event import (
     get_event_banner_img, 
     extract_ban_event,
     get_card_supply_type,
+    get_card_supply_type_resolver,
 )
 
 
@@ -179,8 +180,22 @@ async def search_multi_cards(ctx: SekaiHandlerContext, args: str, cards: List[di
     nickname, args = extract_nickname_from_args(args)
     chara_id = get_cid_by_nickname(nickname)
 
-    # 筛选卡牌
-    ret = []
+    # 先执行纯内存同步条件过滤，再为命中候选批量查日服供应类型与技能类型。
+    now = datetime.now()
+    target_year = int(year) if year is not None else None
+    target_chara_id = int(chara_id) if chara_id is not None else None
+    search_supplies = None
+    if supply is not None:
+        if supply == "festival_limited":
+            search_supplies = {"bloom_festival_limited", "colorful_festival_limited"}
+        elif supply == "all_limited":
+            search_supplies = set(CARD_SUPPLIES_SHOW_NAMES.keys())
+        elif supply == "not_limited":
+            search_supplies = {"normal"}
+        else:
+            search_supplies = {supply}
+
+    candidates = []
     for card in cards:
         card_id = card["id"]
         card_sid = card["skillId"]
@@ -190,42 +205,45 @@ async def search_multi_cards(ctx: SekaiHandlerContext, args: str, cards: List[di
         release_time = datetime.fromtimestamp(card["releaseAt"] / 1000)
 
         if contain_leak:
-            if only_leak and release_time <= datetime.now(): 
+            if only_leak and release_time <= now: 
                 continue
-        elif release_time > datetime.now():
-                continue
+        elif release_time > now:
+            continue
 
         if event_card_ids is not None and card_id not in event_card_ids: continue
         if skill_ids is not None and card_sid not in skill_ids: continue
         if attr is not None and card["attr"] != attr: continue
-
-        supply_type = await get_card_supply_type(ctx, card["id"])
-        card["supply_show_name"] = CARD_SUPPLIES_SHOW_NAMES.get(supply_type, None)
-        if supply is not None:
-            search_supplies = []
-            if supply == "festival_limited":
-                search_supplies = ["bloom_festival_limited", "colorful_festival_limited"]
-            elif supply == "all_limited":
-                search_supplies = CARD_SUPPLIES_SHOW_NAMES.keys()
-            elif supply == "not_limited":
-                search_supplies = ["normal"]
-            else:
-                search_supplies = [supply]
-            if supply_type not in search_supplies: continue
-
-        skill_type = (await ctx.md.skills.find_by_id(card["skillId"]))["descriptionSpriteName"]
-        card["skill_type"] = skill_type
-        if skill is not None:
-            if skill_type != skill: continue
-
         if target_unit is not None and target_unit not in (card_unit, card_support_unit): continue
         if target_main_unit is not None and card_unit != target_main_unit: continue
         if target_support_unit is not None and card_support_unit != target_support_unit: continue
-        
-        if year is not None and release_time.year != int(year): continue
+        if target_year is not None and release_time.year != target_year: continue
         if vs_unit is not None and card_support_unit != vs_unit: continue
         if rare is not None and card["cardRarityType"] != rare: continue
-        if chara_id is not None and card_cid != int(chara_id): continue
+        if target_chara_id is not None and card_cid != target_chara_id: continue
+
+        candidates.append(card)
+
+    if not candidates:
+        return [], args.strip()
+
+    resolve_supply = await get_card_supply_type_resolver()
+    skills_by_id = await ctx.md.skills.get_indexed("id") if hasattr(ctx.md.skills, "get_indexed") else None
+
+    ret = []
+    for card in candidates:
+        supply_type = resolve_supply(card["id"])
+        card["supply_show_name"] = CARD_SUPPLIES_SHOW_NAMES.get(supply_type, None)
+        if search_supplies is not None and supply_type not in search_supplies:
+            continue
+
+        matched_skills = skills_by_id.get(card["skillId"]) if skills_by_id is not None else None
+        if matched_skills:
+            skill_type = matched_skills[0]["descriptionSpriteName"]
+        else:
+            skill_type = (await ctx.md.skills.find_by_id(card["skillId"]))["descriptionSpriteName"]
+        card["skill_type"] = skill_type
+        if skill is not None and skill_type != skill:
+            continue
 
         ret.append(card)
 
@@ -271,8 +289,17 @@ async def compose_card_list_image(ctx: SekaiHandlerContext, cards: List[Dict], q
         except: 
             logger.print_exc(f"获取卡牌{card['id']}完整缩略图失败")
             return UNKNOWN_IMG, UNKNOWN_IMG
-    thumbs = await batch_gather(*[get_thumb_nothrow(card) for card in cards])
-    card_and_thumbs = [(card, thumb) for card, thumb in zip(cards, thumbs) if thumb is not None]
+    thumb_requests = {}
+    for card in cards:
+        cid = card['id']
+        if cid not in thumb_requests:
+            thumb_requests[cid] = lambda card=card: get_thumb_nothrow(card)
+    thumbs_by_id = await prepare_assets(thumb_requests)
+    card_and_thumbs = [
+        (card, thumbs_by_id[card['id']])
+        for card in cards
+        if thumbs_by_id[card['id']] is not None
+    ]
     card_and_thumbs.sort(key=lambda x: (x[0]['releaseAt'], x[0]['id']), reverse=True)
 
     bg_unit = await get_unit_by_card_id(ctx, cards[0]['id'])
@@ -723,8 +750,17 @@ async def compose_box_image(
         after_training = only_has_after_training(card) or (has_after_training(card) and use_after_training)
         return await get_card_full_thumbnail(ctx, card, after_training)
 
-    card_imgs = await batch_gather(*[load_thumbnail(card) for card in visible])
-    visible = [dict(card, img=img) for card, img in zip(visible, card_imgs) if img is not None]
+    thumb_requests = {}
+    for card in visible:
+        cid = card['id']
+        if cid not in thumb_requests:
+            thumb_requests[cid] = lambda card=card: load_thumbnail(card)
+    card_imgs_by_id = await prepare_assets(thumb_requests)
+    visible = [
+        dict(card, img=card_imgs_by_id[card['id']])
+        for card in visible
+        if card_imgs_by_id[card['id']] is not None
+    ]
     assert_and_reply(visible, '没有可显示的卡牌图片')
     chara_cards = _group_box_cards(visible)
     geometry = _get_box_geometry(chara_cards)

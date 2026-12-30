@@ -18,6 +18,7 @@ from .sk_sql import (
     Ranking, 
     publish_verified_ranking_zip,
     query_ranking, 
+    query_rankings_by_uids,
     query_latest_ranking, 
     query_stable_final_cutoff_sample,
     query_first_ranking_after,
@@ -1154,7 +1155,13 @@ async def compose_cf_image(ctx: SekaiHandlerContext, qtype: str, qval: Union[str
                 r = find_by_predicate(latest_ranks, lambda x: x.rank == rank)
                 assert_and_reply(r, f"找不到排名 {rank} 的榜线数据")
                 uid_list.append(r.uid)
-            ranks_list = await batch_gather(*[query_ranking(ctx.region, eid, uid=uid, start_time=cf_start_time) for uid in uid_list])
+            rankings_by_uid = await query_rankings_by_uids(
+                ctx.region,
+                eid,
+                uid_list,
+                start_time=cf_start_time,
+            )
+            ranks_list = [rankings_by_uid.get(str(uid), []) for uid in uid_list]
         case _:
             raise ReplyException(f"不支持的查询类型: {qtype}")
 

@@ -119,17 +119,48 @@ def get_left_transparent_width(img: Image.Image) -> int:
     left_width = np.argmax(col_has_pixel)
     return left_width
 
+async def get_card_supply_type_resolver():
+    """预加载日服卡牌与供应类型索引，返回按卡牌 ID 查询供应类型的同步函数。"""
+    jp_cards_by_id, jp_supplies_by_id = await asyncio.gather(
+        RegionMasterDataWrapper("jp", "cards").get_indexed("id"),
+        RegionMasterDataWrapper("jp", "cardSupplies").get_indexed("id"),
+    )
+    jp_cards_by_id = jp_cards_by_id or {}
+    jp_supplies_by_id = jp_supplies_by_id or {}
+
+    def resolve(cid: int) -> str:
+        cards = jp_cards_by_id.get(cid)
+        if not cards:
+            return "normal"
+        supply_id = cards[0].get("cardSupplyId")
+        if supply_id is None:
+            return "normal"
+        supplies = jp_supplies_by_id.get(supply_id)
+        if supplies:
+            return supplies[0]["cardSupplyType"]
+        return "normal"
+
+    return resolve
+
+
 # 判断某个卡牌id的限定类型
 async def get_card_supply_type(ctx: SekaiHandlerContext, cid: int) -> str:
-    ctx = SekaiHandlerContext.from_region("jp")
-    card = await ctx.md.cards.find_by_id(cid)
+    card = await RegionMasterDataWrapper("jp", "cards").find_by_id(cid)
     if not card or 'cardSupplyId' not in card:
         return "normal"
-    if card_supply := await ctx.md.card_supplies.find_by_id(card["cardSupplyId"]):
+    if card_supply := await RegionMasterDataWrapper("jp", "cardSupplies").find_by_id(card["cardSupplyId"]):
         return card_supply["cardSupplyType"]
     return "normal"
 
-async def get_event_detail(ctx: SekaiHandlerContext, event_or_event_id: Union[int, Dict], require_assets: List[str], *, card_thumb_limit=None) -> EventDetail:
+async def get_event_detail(
+    ctx: SekaiHandlerContext,
+    event_or_event_id: Union[int, Dict],
+    require_assets: List[str],
+    *,
+    card_thumb_limit=None,
+    ban_event_ids: set[int] | None = None,
+    resolve_supply=None,
+) -> EventDetail:
     """读取活动信息与所需素材，缺少活动卡时保留时间、加成和所属团信息。
 
     card_thumb_limit 只限制缩略图准备数量，活动卡列表保持完整。
@@ -164,7 +195,12 @@ async def get_event_detail(ctx: SekaiHandlerContext, event_or_event_id: Union[in
     bonus_attrs = [attr for attr in CARD_ATTRS if attr in bonus_attrs]
     bonus_attr = bonus_attrs[0] if len(bonus_attrs) == 1 else None
 
-    banner_cid = await get_event_banner_chara_id(ctx, event)
+    banner_cid = await get_event_banner_chara_id(
+        ctx,
+        event,
+        ban_event_ids=ban_event_ids,
+        resolve_supply=resolve_supply,
+    )
     unit = None
     if banner_cid:
         unit = get_unit_by_chara_id(banner_cid)
@@ -184,23 +220,27 @@ async def get_event_detail(ctx: SekaiHandlerContext, event_or_event_id: Union[in
     
     assert not require_assets or all(a in ['banner', 'logo', 'bg', 'story_bg', 'ban_chara', 'card_thumbs'] for a in require_assets)
 
-    requests = {}
-    if 'banner' in require_assets:
-        requests['banner'] = lambda: get_event_banner_img(ctx, event)
-    for kind, path in (
-        ('logo', f'event/{asset_name}/logo/logo.png'),
-        ('bg', f'event/{asset_name}/screen/bg.png'),
-        ('story_bg', f'event_story/{asset_name}/screen_image/story_bg.png'),
-        ('ban_chara', f'event/{asset_name}/screen/character.png'),
-    ):
-        if kind in require_assets and not (etype == 'world_bloom' and kind in ('story_bg', 'ban_chara')):
-            options = {} if kind == 'logo' else {'default': None}
-            requests[kind] = lambda path=path, options=options: ctx.rip.img(path, **options)
-    if 'card_thumbs' in require_assets:
-        thumbnail_cards = event_cards[:card_thumb_limit] if card_thumb_limit is not None else event_cards
-        for card in thumbnail_cards:
-            requests['card', card['id']] = lambda card=card: get_card_full_thumbnail(ctx, card, after_training=False)
-    prepared = await prepare_assets(requests)
+    if require_assets:
+        requests = {}
+        if 'banner' in require_assets:
+            requests['banner'] = lambda: get_event_banner_img(ctx, event)
+        for kind, path in (
+            ('logo', f'event/{asset_name}/logo/logo.png'),
+            ('bg', f'event/{asset_name}/screen/bg.png'),
+            ('story_bg', f'event_story/{asset_name}/screen_image/story_bg.png'),
+            ('ban_chara', f'event/{asset_name}/screen/character.png'),
+        ):
+            if kind in require_assets and not (etype == 'world_bloom' and kind in ('story_bg', 'ban_chara')):
+                options = {} if kind == 'logo' else {'default': None}
+                requests[kind] = lambda path=path, options=options: ctx.rip.img(path, **options)
+        if 'card_thumbs' in require_assets:
+            thumbnail_cards = event_cards[:card_thumb_limit] if card_thumb_limit is not None else event_cards
+            for card in thumbnail_cards:
+                requests['card', card['id']] = lambda card=card: get_card_full_thumbnail(ctx, card, after_training=False)
+        prepared = await prepare_assets(requests)
+    else:
+        thumbnail_cards = []
+        prepared = {}
     event_banner, event_logo, event_bg, event_story_bg, event_ban_chara_img = (
         prepared.get(kind) for kind in ('banner', 'logo', 'bg', 'story_bg', 'ban_chara'))
     event_card_thumbs = [prepared['card', card['id']] for card in thumbnail_cards] if 'card_thumbs' in require_assets else []
@@ -356,32 +396,52 @@ async def get_ban_events_id_set(ctx: SekaiHandlerContext) -> set[int]:
     return ret & {event['id'] for event in events}
 
 # 判断是否是箱活
-async def is_ban_event(ctx: SekaiHandlerContext, event: dict) -> bool:
+async def is_ban_event(
+    ctx: SekaiHandlerContext,
+    event: dict,
+    *,
+    ban_event_ids: set[int] | None = None,
+) -> bool:
     if event['eventType'] not in ('marathon', 'cheerful_carnival'):
         return False
-    return event['id'] in await get_ban_events_id_set(ctx)
+    if ban_event_ids is None:
+        ban_event_ids = await get_ban_events_id_set(ctx)
+    return event['id'] in ban_event_ids
 
-async def get_event_banner_card(ctx: SekaiHandlerContext, event_id: int) -> Optional[dict]:
+async def get_event_banner_card(
+    ctx: SekaiHandlerContext,
+    event_id: int,
+    *,
+    resolve_supply=None,
+) -> Optional[dict]:
     """返回 ID 最小的非庆典活动卡，跳过缺失记录，候选为空时返回 None。"""
     event_cards = await ctx.md.event_cards.find_by('eventId', event_id, mode="all")
     cards = await ctx.md.cards.collect_by_ids(ec['cardId'] for ec in event_cards)
     for card in sorted(cards, key=lambda card: card['id']):
-        if "festival_limited" not in await get_card_supply_type(ctx, card['id']):
+        supply_type = resolve_supply(card['id']) if resolve_supply is not None else await get_card_supply_type(ctx, card['id'])
+        if "festival_limited" not in supply_type:
             return card
     return None
 
 
-async def get_event_banner_chara_id(ctx: SekaiHandlerContext, event: dict) -> int | None:
+async def get_event_banner_chara_id(
+    ctx: SekaiHandlerContext,
+    event: dict,
+    *,
+    ban_event_ids: set[int] | None = None,
+    resolve_supply=None,
+) -> int | None:
     """返回个人箱主角色 ID，非箱活或没有合格活动卡时返回 None。"""
-    if not await is_ban_event(ctx, event):
+    if not await is_ban_event(ctx, event, ban_event_ids=ban_event_ids):
         return None
-    banner_card = await get_event_banner_card(ctx, event['id'])
+    banner_card = await get_event_banner_card(ctx, event['id'], resolve_supply=resolve_supply)
     return banner_card['characterId'] if banner_card else None
 
 # 获取某个角色所有箱活（按时间顺序排列）
 async def get_chara_ban_events(ctx: SekaiHandlerContext, cid: int) -> List[dict]:
-    ban_events = await ctx.md.events.collect_by_ids(await get_ban_events_id_set(ctx))
-    ban_events = [e for e in ban_events if await get_event_banner_chara_id(ctx, e) == cid]
+    ban_event_ids = await get_ban_events_id_set(ctx)
+    ban_events = await ctx.md.events.collect_by_ids(ban_event_ids)
+    ban_events = [e for e in ban_events if await get_event_banner_chara_id(ctx, e, ban_event_ids=ban_event_ids) == cid]
     assert_and_reply(ban_events, f"角色{get_character_first_nickname(cid)}没有箱活")  
     ban_events.sort(key=lambda x: x['startAt'])
     for i, e in enumerate(ban_events, 1):
@@ -391,14 +451,31 @@ async def get_chara_ban_events(ctx: SekaiHandlerContext, cid: int) -> List[dict]
 # 合成活动列表图片
 async def compose_event_list_image(ctx: SekaiHandlerContext, filter: EventListFilter) -> Image.Image:
     events = await ctx.md.events.get_sorted('startAt')
-    details: List[EventDetail] = await batch_gather(*[get_event_detail(ctx, e, ['banner', 'card_thumbs']) for e in events])
+    ban_event_ids, resolve_supply = await asyncio.gather(
+        get_ban_events_id_set(ctx),
+        get_card_supply_type_resolver(),
+    )
+    # 先只准备元数据并完成筛选，避免为未命中的上百期活动加载横幅与卡牌缩略图。
+    details: List[EventDetail] = await batch_gather(
+        *[
+            get_event_detail(
+                ctx,
+                e,
+                [],
+                ban_event_ids=ban_event_ids,
+                resolve_supply=resolve_supply,
+            )
+            for e in events
+        ]
+    )
 
+    now = datetime.now()
     filtered_details: List[EventDetail] = []
     for d in details:
         if filter:
             if filter.leak is not None:
-                if filter.leak and d.start_time <= datetime.now(): continue
-                if not filter.leak and d.start_time > datetime.now(): continue
+                if filter.leak and d.start_time <= now: continue
+                if not filter.leak and d.start_time > now: continue
             if filter.attr and filter.attr not in d.bonus_attrs: continue
             if filter.cids and any(cid not in d.bonus_cids for cid in filter.cids): continue
             if filter.banner_cid and filter.banner_cid != d.banner_cid: continue
@@ -413,6 +490,19 @@ async def compose_event_list_image(ctx: SekaiHandlerContext, filter: EventListFi
         filtered_details.append(d)
 
     assert_and_reply(filtered_details, "没有符合筛选条件的活动")
+
+    # 活动列表每期最多展示 6 张卡，合并为单次资源准备批量加载并去重。
+    requests = {}
+    for d in filtered_details:
+        requests[('banner', d.eid)] = lambda event=d.event: get_event_banner_img(ctx, event)
+        for card in d.event_cards[:6]:
+            key = ('card', card['id'])
+            if key not in requests:
+                requests[key] = lambda card=card: get_card_full_thumbnail(ctx, card, after_training=False)
+    prepared = await prepare_assets(requests)
+    for d in filtered_details:
+        d.event_banner = prepared[('banner', d.eid)]
+        d.event_card_thumbs = [prepared[('card', card['id'])] for card in d.event_cards[:6]]
 
     row_count = math.ceil(math.sqrt(len(filtered_details)))
 
@@ -503,11 +593,19 @@ async def get_event_by_ban_name(ctx: SekaiHandlerContext, ban_name: str) -> Opti
         return None
 
     assert_and_reply(query.index >= 1, "箱数必须大于等于1")
-    ban_event_id_set = await get_ban_events_id_set(ctx)
+    ban_event_id_set, resolve_supply = await asyncio.gather(
+        get_ban_events_id_set(ctx),
+        get_card_supply_type_resolver(),
+    )
     events = []
     for eid in ban_event_id_set:
         event = await ctx.md.events.find_by_id(eid)
-        banner_cid = await get_event_banner_chara_id(ctx, event)
+        banner_cid = await get_event_banner_chara_id(
+            ctx,
+            event,
+            ban_event_ids=ban_event_id_set,
+            resolve_supply=resolve_supply,
+        )
         if banner_cid == query.cid:
             events.append(event)
     if not events:

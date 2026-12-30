@@ -463,7 +463,12 @@ async def compose_gacha_list_image(ctx: SekaiHandlerContext, filter: GachaFilter
     page = max(1, min(filter.page, total_pages)) if filter.page is not None else total_pages
     start_index = (page - 1) * page_size
     gachas = gachas[start_index:start_index+page_size]
-    logos = await batch_gather(*[get_gacha_logo(ctx, g) for g in gachas])
+    logo_requests = {
+        g.id: (lambda g=g: get_gacha_logo(ctx, g))
+        for g in gachas
+    }
+    logos_by_id = await prepare_assets(logo_requests)
+    logos = [logos_by_id[g.id] for g in gachas]
 
     row_count = math.ceil(math.sqrt(len(gachas)))
     style1 = TextStyle(font=DEFAULT_HEAVY_FONT, size=12, color=(50, 50, 50))
@@ -789,8 +794,10 @@ async def _compose_gacha_detail_image(ctx: SekaiHandlerContext, gacha: Gacha, fu
                     guaranteed_pickup_rate += card.guaranteed_rate
                     guaranteed_pickup_cards.append(card)
     card_ids = list(card_ids)
-    thumbs = await batch_gather(*[get_card_full_thumbnail(ctx, card_id) for card_id in card_ids])
-    card_thumbs: Dict[int, Image.Image] = {id: thumb for id, thumb in zip(card_ids, thumbs)}
+    card_thumbs: Dict[int, Image.Image] = await prepare_assets({
+        card_id: (lambda card_id=card_id: get_card_full_thumbnail(ctx, card_id))
+        for card_id in card_ids
+    })
     raw_preview = raw_gacha(ctx.region, gacha.id)
     try:
         inline_extension = single_column(raw_preview, ctx.region)
@@ -962,8 +969,10 @@ async def compose_gacha_spin_image(ctx: SekaiHandlerContext, gacha: Gacha, cards
         if isinstance(i, int):
             card_ids.add(i)
     card_ids = list(card_ids)
-    thumbs = await batch_gather(*[get_card_full_thumbnail(ctx, card_id) for card_id in card_ids])
-    card_thumbs: Dict[int, Image.Image] = { id: thumb for id, thumb in zip(card_ids, thumbs) }
+    card_thumbs: Dict[int, Image.Image] = await prepare_assets({
+        card_id: (lambda card_id=card_id: get_card_full_thumbnail(ctx, card_id))
+        for card_id in card_ids
+    })
 
     # 绘图
     style1 = TextStyle(font=DEFAULT_BOLD_FONT, size=32, color=(75, 75, 75))
@@ -1171,12 +1180,17 @@ async def compose_gacha_record_image(ctx: SekaiHandlerContext, qid: int, spec_gi
     for gid, gdata in records:
         card_ids.update([cid for cid, _, _ in gdata.get('cards', [])])
     card_ids = list(card_ids)
-    card_thumbs = await batch_gather(*[get_card_full_thumbnail(ctx, cid) for cid in card_ids])
-    card_thumbs = { cid: thumb for cid, thumb in zip(card_ids, card_thumbs) }
-    
+    # 合并准备卡面缩略图与卡池 Logo，避免两次独立批处理并在线程池内解码。
+    record_asset_requests = {}
+    for cid in card_ids:
+        record_asset_requests[('card', cid)] = lambda cid=cid: get_card_full_thumbnail(ctx, cid)
     gacha_ids = [gid for gid, _ in records]
-    gacha_logos = await batch_gather(*[get_gacha_logo(ctx, gid) for gid in gacha_ids])
-    gacha_logos = { gid: banner for gid, banner in zip(gacha_ids, gacha_logos) }
+    for gid in gacha_ids:
+        if ('logo', gid) not in record_asset_requests:
+            record_asset_requests[('logo', gid)] = lambda gid=gid: get_gacha_logo(ctx, gid)
+    prepared_record_assets = await prepare_assets(record_asset_requests)
+    card_thumbs = {cid: prepared_record_assets[('card', cid)] for cid in card_ids}
+    gacha_logos = {gid: prepared_record_assets[('logo', gid)] for gid in gacha_ids}
 
     style1 = TextStyle(font=DEFAULT_BOLD_FONT, size=18, color=(0, 0, 0))
     style2 = TextStyle(font=DEFAULT_FONT, size=16, color=(50, 50, 50))

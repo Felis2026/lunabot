@@ -917,7 +917,7 @@ class RegionMasterDataWrapper:
                 else: return None
             if mode == 'first': return ret[0]
             if mode == 'last':  return ret[-1]
-            if mode == 'all': return ret
+            if mode == 'all': return list(ret)
             raise ValueError(f"未知的查找模式: {mode}")
         # 没有索引的情况下遍历查找
         data = await self.get()
@@ -1095,14 +1095,22 @@ MasterDataManager.set_index_keys("mysekaiMusicRecords", ['id', 'externalId'])
 MasterDataManager.set_index_keys("musicTags", ['id', 'musicId'])
 MasterDataManager.set_index_keys("musicCategories", ['id', 'musicId'])
 MasterDataManager.set_index_keys("eventDeckBonuses", ['id', 'eventId'])
-MasterDataManager.set_index_keys("eventCards", ['id', 'eventId'])
+MasterDataManager.set_index_keys("eventCards", ['id', 'eventId', 'cardId'])
 MasterDataManager.set_index_keys("musicDifficulties", ['id', 'musicId'])
 MasterDataManager.set_index_keys("cardEpisodes", ['id', 'cardId'])
 MasterDataManager.set_index_keys("shopItems", ['id', 'resourceBoxId'])
 MasterDataManager.set_index_keys("areaItemLevels", ['areaItemId'])
 MasterDataManager.set_index_keys("limitedTimeMusics", ['id', 'musicId'])
 MasterDataManager.set_index_keys("levels", ['id', 'levelType'])
-MasterDataManager.set_index_keys("eventMusics", ['id', 'eventId'])
+MasterDataManager.set_index_keys("eventMusics", ['id', 'eventId', 'musicId'])
+MasterDataManager.set_index_keys("gameCharacterUnits", ['id', 'gameCharacterId'])
+MasterDataManager.set_index_keys("characterRanks", ['id', 'characterId'])
+MasterDataManager.set_index_keys("musicVocals", ['id', 'musicId'])
+MasterDataManager.set_index_keys("worldBlooms", ['id', 'eventId'])
+MasterDataManager.set_index_keys("eventHonorBonuses", ['id', 'eventId'])
+MasterDataManager.set_index_keys("eventCardBonusLimits", ['id', 'eventId'])
+MasterDataManager.set_index_keys("eventSkillScoreUpLimits", ['id', 'eventId'])
+MasterDataManager.set_index_keys("cheerfulCarnivalTeams", ['id', 'eventId'])
 
 MasterDataManager.set_sort_keys('events', ['startAt'])
 
@@ -1870,13 +1878,50 @@ def log_rip_asset_img_cache_info():
 # ================================ 静态图片资源 ================================ #
 
 DEFAULT_STATIC_IMAGE_DIR = f"{SEKAI_ASSET_DIR}/static_images"
+# 默认静态图目录全量解码超过 400 MB，其中背景大图占一半以上。
+# 内存预算控制在 64 MB，保证高频小图标常驻并按 LRU 淘汰低频背景大图。
+STATIC_IMAGE_CACHE_MAX_BYTES = 64 * 1024 * 1024
+STATIC_IMAGE_STAT_TTL_SECONDS = 5.0
 
-@dataclass  
+
+def _estimate_image_bytes(img: Image.Image) -> int:
+    """估算 PIL 图片解码后的像素内存字节数。"""
+    return img.width * img.height * max(1, len(img.getbands()))
+
+
 class StaticImageRes:
-    def __init__(self, dir: str = None):
+    """基础目录下的静态图片读取器，带字节预算 LRU 缓存和短时 stat 缓存。"""
+
+    def __init__(
+        self,
+        dir: str = None,
+        *,
+        max_cache_bytes: int = STATIC_IMAGE_CACHE_MAX_BYTES,
+        stat_ttl_seconds: float = STATIC_IMAGE_STAT_TTL_SECONDS,
+    ):
         self.dir = dir or DEFAULT_STATIC_IMAGE_DIR
-        self.images: Dict[str, Tuple[Image.Image, int]] = {}  # path -> (image, mtime)
+        self.max_cache_bytes = max(0, int(max_cache_bytes))
+        self.stat_ttl_seconds = max(0.0, float(stat_ttl_seconds))
+        # path -> (image, mtime_ms, checked_at_mono, image_bytes)
+        self.images: OrderedDict[str, Tuple[Image.Image, int, float, int]] = OrderedDict()
+        self._cached_bytes: int = 0
         self.lock = threading.Lock()
+
+    def _evict_key_locked(self, path: str) -> None:
+        entry = self.images.pop(path, None)
+        if entry is not None:
+            self._cached_bytes -= entry[3]
+
+    def _store_locked(self, path: str, img: Image.Image, mtime: int, checked_at: float) -> None:
+        self._evict_key_locked(path)
+        size_bytes = _estimate_image_bytes(img)
+        if self.max_cache_bytes <= 0 or size_bytes > self.max_cache_bytes:
+            return
+        while self.images and self._cached_bytes + size_bytes > self.max_cache_bytes:
+            _, evicted = self.images.popitem(last=False)
+            self._cached_bytes -= evicted[3]
+        self.images[path] = (img, mtime, checked_at, size_bytes)
+        self._cached_bytes += size_bytes
 
     def get(
         self,
@@ -1887,7 +1932,7 @@ class StaticImageRes:
     ) -> Image.Image | None:
         """读取基础目录下的图片资源，返回独立图片副本。
 
-        本地文件更新后自动重新加载，指定 size 时缩放到对应尺寸；
+        本地文件更新后在短时 stat TTL 到期时自动重载，指定 size 时缩放到对应尺寸；
         allow_error=True 时读取失败记录告警并返回默认占位图副本。
         """
         fullpath = pjoin(self.dir, path)
@@ -1901,26 +1946,71 @@ class StaticImageRes:
             default_resized = resize_by_optional_size(default, size)
             return default_resized.copy() if default_resized is default else default_resized
 
-        if not osp.exists(fullpath):
-            return raise_or_return_default(FileNotFoundError(f"静态图片资源 {fullpath} 不存在"))
-        try:
-            with self.lock:
-                img, time = self.images.get(path, (None, None))
-                mtime = int(os.path.getmtime(fullpath) * 1000)
-                if mtime != time:
-                    self.images[path] = (open_image(fullpath).convert('RGBA'), mtime)
-                img, time = self.images[path]
-            # 缓存始终保存原图；缩放在锁外生成结果，同尺寸或原尺寸也返回独立副本。
+        def copy_for_caller(source: Image.Image) -> Image.Image:
             if size:
-                resized = resize_by_optional_size(img, size)
-                return resized.copy() if resized is img else resized
-            return img.copy()
+                resized = resize_by_optional_size(source, size)
+                return resized.copy() if resized is source else resized
+            return source.copy()
+
+        now = time.monotonic()
+        cached_img: Image.Image | None = None
+        with self.lock:
+            entry = self.images.get(path)
+            if entry is not None and (now - entry[2]) < self.stat_ttl_seconds:
+                self.images.move_to_end(path)
+                cached_img = entry[0]
+        if cached_img is not None:
+            return copy_for_caller(cached_img)
+
+        try:
+            st = os.stat(fullpath)
+        except OSError:
+            with self.lock:
+                self._evict_key_locked(path)
+            return raise_or_return_default(FileNotFoundError(f"静态图片资源 {fullpath} 不存在"))
+
+        mtime = int(st.st_mtime * 1000)
+        with self.lock:
+            entry = self.images.get(path)
+            if entry is not None and entry[1] == mtime:
+                cached_img, _, _, size_bytes = entry
+                self.images[path] = (cached_img, mtime, time.monotonic(), size_bytes)
+                self.images.move_to_end(path)
+        if cached_img is not None:
+            return copy_for_caller(cached_img)
+
+        try:
+            # 磁盘读与解码放在锁外执行，避免加载大图时阻塞其他缓存命中。
+            img = open_image(fullpath).convert('RGBA')
         except Exception:
+            with self.lock:
+                self._evict_key_locked(path)
             return raise_or_return_default(FileNotFoundError(f"读取静态图片资源 {fullpath} 失败"))
+
+        with self.lock:
+            self._store_locked(path, img, mtime, time.monotonic())
+        return copy_for_caller(img)
+
+
+_DEFAULT_STATIC_IMAGE_RES: StaticImageRes | None = None
+_DEFAULT_STATIC_IMAGE_RES_LOCK = threading.Lock()
+
+
+def get_default_static_image_res() -> StaticImageRes:
+    """返回默认静态图目录的共享单例，复用进程内有界图片缓存。"""
+    global _DEFAULT_STATIC_IMAGE_RES
+    if _DEFAULT_STATIC_IMAGE_RES is None:
+        with _DEFAULT_STATIC_IMAGE_RES_LOCK:
+            if _DEFAULT_STATIC_IMAGE_RES is None:
+                _DEFAULT_STATIC_IMAGE_RES = StaticImageRes(DEFAULT_STATIC_IMAGE_DIR)
+    return _DEFAULT_STATIC_IMAGE_RES
 
 
 
 # ================================ 网页Json资源 ================================ #
+
+WEB_JSON_BG_RETRY_COOLDOWN_SECONDS = 60.0
+
 
 class WebJsonRes:
     def __init__(
@@ -1940,8 +2030,13 @@ class WebJsonRes:
         self.hash: str = None
         self.last_success_url: str | None = None
         self.file_cache_path: str | None = None
+        self._file_cache_checked: bool = False
+        self._file_cache_task: asyncio.Task | None = None
+        self._update_task: asyncio.Task | None = None
+        self._task_waiters: dict[asyncio.Task, bool] = {}
+        self._last_failed_at: float = 0.0
         if file_cache:
-            # 使用资源名作为文件名，方便在本地直接定位某个网页 JSON 的兜底缓存。
+            # 使用资源名作为文件名，方便在本地直接定位某个网页 JSON 的本地缓存。
             self.file_cache_path = f"{SEKAI_DATA_DIR}/webjson/{self.name}.json"
 
     # ================================ 数据源归一化 ================================ #
@@ -1964,7 +2059,49 @@ class WebJsonRes:
             normalized.append(item)
             seen.add(item)
         return normalized
-    
+
+    @staticmethod
+    def _hash_and_save_file_cache_sync(path: str | None, data: Any, name: str) -> str:
+        raw_bytes = dumps_json(data, indent=False).encode('utf-8')
+        data_hash = get_md5(raw_bytes)
+        if path:
+            tmp_path: str | None = None
+            try:
+                parent = os.path.dirname(path)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                tmp_path = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+                with open(tmp_path, "wb") as f:
+                    f.write(raw_bytes)
+                os.replace(tmp_path, path)
+                tmp_path = None
+            except Exception as cache_err:
+                logger.warning(
+                    f"网页Json资源 [{name}] 写入本地缓存失败: {get_exc_desc(cache_err)}"
+                )
+            finally:
+                if tmp_path is not None:
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+        return data_hash
+
+    def _load_file_cache_sync(self) -> tuple[Any, str, datetime] | None:
+        """在工作线程中读取本地磁盘缓存并计算内容摘要。"""
+        if not self.file_cache_path or not os.path.isfile(self.file_cache_path):
+            return None
+        try:
+            data = load_json(self.file_cache_path)
+            data_hash = get_md5(dumps_json(data, indent=False).encode('utf-8'))
+            mtime = datetime.fromtimestamp(os.path.getmtime(self.file_cache_path))
+            return data, data_hash, mtime
+        except Exception as cache_err:
+            logger.warning(
+                f"网页Json资源 [{self.name}] 读取本地缓存失败: {get_exc_desc(cache_err)}"
+            )
+            return None
+
     async def _download(self, timeout: float):
         # ================================ 多地址顺序回退 ================================ #
         # 按配置顺序尝试网页 JSON 数据源；主地址故障时自动切换到后续备用地址。
@@ -1980,17 +2117,17 @@ class WebJsonRes:
                     download_json(current_url),
                     timeout,
                 )
+                data_hash = await run_in_pool(
+                    self._hash_and_save_file_cache_sync,
+                    self.file_cache_path,
+                    data,
+                    self.name,
+                )
                 self.data = data
-                self.hash = get_md5(dumps_json(self.data, indent=False).encode('utf-8'))
+                self.hash = data_hash
                 self.update_time = datetime.now()
                 self.last_success_url = current_url
-                if self.file_cache_path:
-                    try:
-                        dump_json(self.data, self.file_cache_path, indent=False)
-                    except Exception as cache_err:
-                        logger.warning(
-                            f"网页Json资源 [{self.name}] 写入本地缓存失败: {get_exc_desc(cache_err)}"
-                        )
+                self._last_failed_at = 0.0
                 logger.info(f"网页Json资源 [{self.name}] 更新成功，使用数据源: {current_url}")
                 return
             except Exception as e:
@@ -1999,54 +2136,155 @@ class WebJsonRes:
                 if idx < len(self.urls):
                     logger.warning(f"网页Json资源 [{self.name}] 数据源不可用，尝试下一个: {current_url} err={truncate(err, 120)}")
 
+        self._last_failed_at = time.monotonic()
         raise Exception(f"网页Json资源 [{self.name}] 所有数据源更新失败: {' | '.join(errors)}")
-    
-    def _try_load_file_cache(self) -> bool:
-        """
-        当在线源全部失败且当前进程里没有旧数据时，尝试从磁盘缓存恢复。
-        这里只做兜底，不替代正常的数据源选择流程。
-        """
-        if not self.file_cache_path or not os.path.exists(self.file_cache_path):
-            return False
+
+    def _finish_download_task(self, task: asyncio.Task) -> None:
+        has_waiter = self._task_waiters.pop(task, False)
+        if self._update_task is task:
+            self._update_task = None
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None and not has_waiter and self.data is not None:
+            logger.warning(f"后台更新网页Json资源 [{self.name}] 失败: {get_exc_desc(exc)}，继续使用旧数据")
+
+    def _ensure_download_task(self, timeout: float, *, background: bool = False) -> asyncio.Task:
+        """将同一资源的并发下载请求合并到单个任务，避免重复下载与写盘。"""
+        task = self._update_task
+        if task is None or task.done():
+            task = asyncio.create_task(self._download(timeout))
+            self._update_task = task
+            self._task_waiters[task] = not background
+            task.add_done_callback(self._finish_download_task)
+        elif not background:
+            self._task_waiters[task] = True
+        return task
+
+    async def _load_initial_file_cache(self) -> None:
+        """并发冷启动时共享同一次本地缓存读取，避免后到的请求绕过本地缓存直接下载。"""
         try:
-            self.data = load_json(self.file_cache_path)
-            self.hash = get_md5(dumps_json(self.data, indent=False).encode('utf-8'))
-            self.update_time = datetime.fromtimestamp(os.path.getmtime(self.file_cache_path))
-            self.last_success_url = "[file-cache]"
-            logger.warning(f"网页Json资源 [{self.name}] 从本地文件缓存中恢复")
-            return True
-        except Exception as cache_err:
-            logger.warning(
-                f"网页Json资源 [{self.name}] 读取本地缓存失败: {get_exc_desc(cache_err)}"
-            )
+            loaded = await run_in_pool(self._load_file_cache_sync)
+            # 读盘期间若已有并发下载完成，不覆盖更新的在线数据。
+            if loaded is not None and self.data is None:
+                self.data, self.hash, self.update_time = loaded
+                self.last_success_url = "[file-cache]"
+                logger.info(f"网页Json资源 [{self.name}] 已加载本地缓存，更新时间: {self.update_time}")
+        finally:
+            self._file_cache_checked = True
+            self._file_cache_task = None
+
+    def _is_data_fresh(self) -> bool:
+        if self.data is None or self.update_interval is None or self.update_time is None:
             return False
+        return datetime.now() - self.update_time <= self.update_interval
 
-    async def _check_before_get(self, timeout: float, raise_on_no_data: bool):
-        if not self.data or not self.update_interval or datetime.now() - self.update_time > self.update_interval:
-            try:
-                await self._download(timeout)
-            except Exception as e:
-                if self.data:
-                    logger.warning(f"更新网页Json资源 [{self.name}] 失败: {get_exc_desc(e)}，继续使用旧数据")
+    def _try_load_file_cache(self) -> bool:
+        """同步加载本地磁盘缓存，保留给需要同步兜底的内部路径。"""
+        loaded = self._load_file_cache_sync()
+        if loaded is None:
+            return False
+        self.data, self.hash, self.update_time = loaded
+        self.last_success_url = "[file-cache]"
+        logger.warning(f"网页Json资源 [{self.name}] 从本地文件缓存中恢复")
+        return True
+
+    async def _check_before_get(
+        self,
+        timeout: float,
+        raise_on_no_data: bool,
+        *,
+        wait_refresh: bool = False,
+    ):
+        if self.data is None and self.file_cache_path and not self._file_cache_checked:
+            cache_task = self._file_cache_task
+            if cache_task is None or cache_task.done():
+                cache_task = asyncio.create_task(self._load_initial_file_cache())
+                self._file_cache_task = cache_task
+            await asyncio.shield(cache_task)
+
+        if self._is_data_fresh():
+            # 需要强一致且依赖落盘文件的调用方若遇到磁盘文件被外部删除，直接补写当前内存快照。
+            if wait_refresh and self.file_cache_path and not os.path.isfile(self.file_cache_path):
+                await run_in_pool(
+                    self._hash_and_save_file_cache_sync,
+                    self.file_cache_path,
+                    self.data,
+                    self.name,
+                )
+            return
+
+        if self.data is not None and not wait_refresh and self.update_interval is not None:
+            # 已有可用旧数据时走后台单飞刷新，避免阻塞交互指令，并对失败做冷却退避。
+            if (
+                self._update_task is None
+                and (
+                    self._last_failed_at <= 0.0
+                    or time.monotonic() - self._last_failed_at >= WEB_JSON_BG_RETRY_COOLDOWN_SECONDS
+                )
+            ):
+                self._ensure_download_task(timeout, background=True)
+            return
+
+        try:
+            task = self._ensure_download_task(timeout, background=False)
+            await asyncio.shield(task)
+        except Exception as e:
+            if self.data is not None:
+                logger.warning(f"更新网页Json资源 [{self.name}] 失败: {get_exc_desc(e)}，继续使用旧数据")
+                if wait_refresh and self.file_cache_path and not os.path.isfile(self.file_cache_path):
+                    await run_in_pool(
+                        self._hash_and_save_file_cache_sync,
+                        self.file_cache_path,
+                        self.data,
+                        self.name,
+                    )
+            else:
+                if raise_on_no_data:
+                    raise Exception(f"更新网页Json资源 [{self.name}] 失败: {get_exc_desc(e)}")
                 else:
-                    if self._try_load_file_cache():
-                        return
-                    if raise_on_no_data:
-                        raise Exception(f"更新网页Json资源 [{self.name}] 失败: {get_exc_desc(e)}")
-                    else:
-                        logger.warning(f"更新网页Json资源 [{self.name}] 失败: {get_exc_desc(e)}，返回None")
-                        self.data = None
+                    logger.warning(f"更新网页Json资源 [{self.name}] 失败: {get_exc_desc(e)}，返回None")
+                    self.data = None
 
-    async def get(self, timeout: float = 5.0, raise_on_no_data: bool = True) -> Any | None:
-        await self._check_before_get(timeout, raise_on_no_data)
+    async def get_snapshot(
+        self,
+        timeout: float = 5.0,
+        raise_on_no_data: bool = True,
+        *,
+        wait_refresh: bool = False,
+    ) -> tuple[Any | None, datetime | None, str | None]:
+        """返回同一次检查后一致的 (data, update_time, hash) 快照。"""
+        await self._check_before_get(timeout, raise_on_no_data, wait_refresh=wait_refresh)
+        return self.data, self.update_time, self.hash
+
+    async def get(
+        self,
+        timeout: float = 5.0,
+        raise_on_no_data: bool = True,
+        *,
+        wait_refresh: bool = False,
+    ) -> Any | None:
+        await self._check_before_get(timeout, raise_on_no_data, wait_refresh=wait_refresh)
         return self.data
     
-    async def get_update_time(self, timeout: float = 5.0, raise_on_no_data: bool = True) -> datetime | None:
-        await self._check_before_get(timeout, raise_on_no_data)
+    async def get_update_time(
+        self,
+        timeout: float = 5.0,
+        raise_on_no_data: bool = True,
+        *,
+        wait_refresh: bool = False,
+    ) -> datetime | None:
+        await self._check_before_get(timeout, raise_on_no_data, wait_refresh=wait_refresh)
         return self.update_time
     
-    async def get_hash(self, timeout: float = 5.0, raise_on_no_data: bool = True) -> str | None:
-        await self._check_before_get(timeout, raise_on_no_data)
+    async def get_hash(
+        self,
+        timeout: float = 5.0,
+        raise_on_no_data: bool = True,
+        *,
+        wait_refresh: bool = False,
+    ) -> str | None:
+        await self._check_before_get(timeout, raise_on_no_data, wait_refresh=wait_refresh)
         return self.hash
     
 

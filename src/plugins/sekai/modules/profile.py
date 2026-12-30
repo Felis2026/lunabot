@@ -1493,10 +1493,13 @@ async def get_basic_profile_card(ctx: SekaiHandlerContext, profile: dict) -> Fra
 async def get_player_avatar_info_by_basic_profile(ctx: SekaiHandlerContext, basic_profile: dict) -> PlayerAvatarInfo:
     decks = basic_profile['userDeck']
     pcards = [find_by(basic_profile['userCards'], 'cardId', decks[f'member{i}']) for i in range(1, 6)]
-    for pcard in pcards:
-        pcard['after_training'] = pcard['defaultImage'] == "special_training" and pcard['specialTrainingStatus'] == "done"
-    card_id = pcards[0]['cardId']
-    avatar_img = await get_card_thumbnail(ctx, card_id, pcards[0]['after_training'], high_res=True)
+    leader_pcard = pcards[0]
+    card_id = leader_pcard['cardId']
+    leader_after = (
+        leader_pcard['defaultImage'] == "special_training"
+        and leader_pcard['specialTrainingStatus'] == "done"
+    )
+    avatar_img = await get_card_thumbnail(ctx, card_id, leader_after, high_res=True)
     cid = (await ctx.md.cards.find_by_id(card_id))['characterId']
     unit = await get_unit_by_card_id(ctx, card_id)
     return PlayerAvatarInfo(card_id, cid, unit, avatar_img)
@@ -1872,10 +1875,13 @@ async def get_player_avatar_info_by_detailed_profile(ctx: SekaiHandlerContext, d
     if any(not pcard for pcard in pcards):
         raise ReplyException(format_suite_missing_fields_error(ctx, detail_profile, ['userCards']))
 
-    for pcard in pcards:
-        pcard['after_training'] = pcard['defaultImage'] == "special_training" and pcard['specialTrainingStatus'] == "done"
-    card_id = pcards[0]['cardId']
-    avatar_img = await get_card_thumbnail(ctx, card_id, pcards[0]['after_training'], high_res=True)
+    leader_pcard = pcards[0]
+    card_id = leader_pcard['cardId']
+    leader_after = (
+        leader_pcard['defaultImage'] == "special_training"
+        and leader_pcard['specialTrainingStatus'] == "done"
+    )
+    avatar_img = await get_card_thumbnail(ctx, card_id, leader_after, high_res=True)
     cid = (await ctx.md.cards.find_by_id(card_id))['characterId']
     unit = await get_unit_by_card_id(ctx, card_id)
     return PlayerAvatarInfo(card_id, cid, unit, avatar_img)
@@ -2385,7 +2391,9 @@ async def _load_v2_leader_portrait(
     leader_card: Optional[dict],
     after_training: bool,
     fallback_thumb: Optional[Image.Image],
-) -> Image.Image:
+    *,
+    return_none_on_miss: bool = False,
+) -> Optional[Image.Image]:
     """按匹配竖图、立绘抠图、整卡卡面、缩略图的顺序加载队长立绘。"""
     if leader_card:
         ab = leader_card["assetbundleName"]
@@ -2397,7 +2405,7 @@ async def _load_v2_leader_portrait(
             )
             if os.path.exists(local_match):
                 try:
-                    return open_image(local_match).convert("RGBA")
+                    return await run_in_pool(lambda p: open_image(p).convert("RGBA"), local_match)
                 except Exception:
                     pass
         for rel in (
@@ -2410,6 +2418,8 @@ async def _load_v2_leader_portrait(
                     return im.convert("RGBA")
             except Exception:
                 pass
+    if return_none_on_miss:
+        return None
     if fallback_thumb is not None:
         return fallback_thumb.convert("RGBA")
     return Image.new("RGBA", (367, 814), (48, 54, 72, 255))
@@ -2531,7 +2541,7 @@ def _v2_get_fitted_unit_bg(unit: Optional[str]) -> Image.Image:
     cached = _V2_BG_FIT_CACHE.get(key)
     if cached is not None:
         return cached
-    raw = SekaiHandlerContext.from_region("jp").static_imgs.get(bg_name).convert("RGB")
+    raw = get_default_static_image_res().get(bg_name).convert("RGB")
     fitted = ImageOps.fit(raw, (_V2_CANVAS_W, _V2_CANVAS_H), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
     _V2_BG_FIT_CACHE[key] = fitted
     return fitted
@@ -3125,11 +3135,20 @@ async def _compose_profile_image_v2(
     leader_card = cards[0] if cards else None
     leader_after = bool(pcards[0]["after_training"]) if pcards and pcards[0] else False
 
-    deck_task = batch_gather(*[
-        get_card_full_thumbnail(ctx, card, pcard=pcard, high_res=True)
-        for card, pcard in zip(cards, pcards)
+    deck_pairs = [
+        (i, card, pcard)
+        for i, (card, pcard) in enumerate(zip(cards, pcards))
         if card and pcard
-    ])
+    ]
+
+    async def _load_v2_deck_cards():
+        prepared = await prepare_assets({
+            i: (lambda card=card, pcard=pcard: get_card_full_thumbnail(ctx, card, pcard=pcard, high_res=True))
+            for i, card, pcard in deck_pairs
+        })
+        return [prepared[i] for i, _, _ in deck_pairs]
+
+    deck_task = _load_v2_deck_cards()
     honors_task = batch_gather(
         _safe_honor(find_by(honors, "seq", 1), True),
         _safe_honor(find_by(honors, "seq", 2), False),
@@ -3137,15 +3156,21 @@ async def _compose_profile_image_v2(
     )
     frame_task = _load_v2_vertical_frame(ctx, uid, detail_profile, avatar_info.cid)
     chal_task = _load_v2_challenge_sticker(ctx, stats["chal_cid"])
+    portrait_task = _load_v2_leader_portrait(
+        ctx, leader_card, leader_after, None, return_none_on_miss=True
+    )
 
-    deck_card_imgs, honor_raws, (frame_native, dyb_native), chal_sticker = await batch_gather(
-        deck_task, honors_task, frame_task, chal_task
+    deck_card_imgs, honor_raws, (frame_native, dyb_native), chal_sticker, leader_portrait = await batch_gather(
+        deck_task, honors_task, frame_task, chal_task, portrait_task
     )
     # 保留固定三槽位，避免主牌为空时副牌前移顶替主牌位。
     honor_imgs = list(honor_raws)
-    leader_portrait = await _load_v2_leader_portrait(
-        ctx, leader_card, leader_after, deck_card_imgs[0] if deck_card_imgs else None
-    )
+    if leader_portrait is None:
+        leader_portrait = (
+            deck_card_imgs[0].convert("RGBA")
+            if deck_card_imgs
+            else Image.new("RGBA", (367, 814), (48, 54, 72, 255))
+        )
 
     if use_custom_bg:
         fitted_bg = ImageOps.fit(
@@ -3206,26 +3231,44 @@ async def _compose_profile_image_v2(
     )
 
 
+_DETAIL_PROFILE_UNSET = object()
+
+
 async def compose_profile_image(
     ctx: SekaiHandlerContext,
     basic_profile: dict,
     vertical: bool = None,
     legacy: bool = None,
+    *,
+    bg_settings: ProfileBgSettings = None,
+    detail_profile: Any = _DETAIL_PROFILE_UNSET,
 ) -> Image.Image:
     """按玩家偏好或本次指令参数绘制新版 16:9、旧版横屏或竖版个人信息图片。"""
-    bg_settings = await get_profile_bg_settings(ctx)
-    detail_profile, _ = await get_detailed_profile(
-        ctx, ctx.user_id, raise_exc=False, ignore_hide=True, 
-        filter=['upload_time', 'userPlayerFrames'],
-        strict=False,
-    )
     uid = str(basic_profile['user']['userId'])
 
     decks = basic_profile['userDeck']
     pcards = [find_by(basic_profile['userCards'], 'cardId', decks[f'member{i}']) for i in range(1, 6)]
     for pcard in pcards:
         pcard['after_training'] = pcard['defaultImage'] == "special_training" and pcard['specialTrainingStatus'] == "done"
-    avatar_info = await get_player_avatar_info_by_basic_profile(ctx, basic_profile)
+
+    async def _get_bg():
+        return bg_settings if bg_settings is not None else await get_profile_bg_settings(ctx)
+
+    async def _get_detail():
+        if detail_profile is not _DETAIL_PROFILE_UNSET:
+            return detail_profile
+        dp, _ = await get_detailed_profile(
+            ctx, ctx.user_id, raise_exc=False, ignore_hide=True,
+            filter=['upload_time', 'userPlayerFrames'],
+            strict=False,
+        )
+        return dp
+
+    bg_settings, detail_profile, avatar_info = await asyncio.gather(
+        _get_bg(),
+        _get_detail(),
+        get_player_avatar_info_by_basic_profile(ctx, basic_profile),
+    )
 
     if vertical is True:
         use_vertical, use_legacy = True, False
@@ -3263,16 +3306,20 @@ async def compose_profile_image(
                 if img: 
                     ImageBox(img, size=(None, 48), shadow=True)
 
+    # 在进入 Canvas 前预先并发准备主队 5 张卡图，避免在画布上下文中串行加载。
+    legacy_card_ids = [pcard['cardId'] for pcard in pcards]
+    legacy_cards = await ctx.md.cards.collect_by_ids(legacy_card_ids)
+    legacy_deck_pairs = list(enumerate(zip(legacy_cards, pcards)))
+    legacy_deck_prepared = await prepare_assets({
+        i: (lambda card=card, pcard=pcard: get_card_full_thumbnail(ctx, card, pcard=pcard, high_res=True))
+        for i, (card, pcard) in legacy_deck_pairs
+    })
+    legacy_deck_card_imgs = [legacy_deck_prepared[i] for i, _ in legacy_deck_pairs]
+
     async def draw_deck(vertical: bool):
         with HSplit().set_content_align('c').set_item_align('c').set_sep(6 if not vertical else 16).set_padding((16, 0)):
-            card_ids = [pcard['cardId'] for pcard in pcards]
-            cards = await ctx.md.cards.collect_by_ids(card_ids)
-            card_imgs = [
-                await get_card_full_thumbnail(ctx, card, pcard=pcard, high_res=True)
-                for card, pcard in zip(cards, pcards)
-            ]
-            for i in range(len(card_imgs)):
-                ImageBox(card_imgs[i], size=(90, 90), image_size_mode='fill', shadow=True)
+            for img in legacy_deck_card_imgs:
+                ImageBox(img, size=(90, 90), image_size_mode='fill', shadow=True)
 
     # 按背景与毛玻璃透明度估算卡片底面亮度，用于原版复用 Unity 富文本时的默认深浅字色匹配。
     _bg_sample = bg.img.convert("RGB").resize((16, 16), Image.Resampling.BILINEAR)
@@ -3519,14 +3566,22 @@ async def set_profile_bg_settings(
 
     profile_bg_settings_db.set(region, settings)
 
-async def get_profile_bg_settings(ctx: SekaiHandlerContext) -> ProfileBgSettings:
-    """读取当前绑定账号的个人信息背景设置，并尝试加载自定义背景图。"""
-    uid = await get_player_bind_id(ctx)
+async def get_profile_bg_settings(ctx: SekaiHandlerContext, *, uid: str = None) -> ProfileBgSettings:
+    """读取当前绑定账号的个人信息背景设置，并尝试在线程池中加载自定义背景图。"""
+    if uid is None:
+        uid = await get_player_bind_id(ctx)
     region = ctx.region
-    try:
-        image = open_image(PROFILE_BG_IMAGE_PATH.format(region=region, uid=uid))
-    except:
-        image = None
+    img_path = PROFILE_BG_IMAGE_PATH.format(region=region, uid=uid)
+
+    def _load_bg_image() -> Optional[Image.Image]:
+        if not os.path.isfile(img_path):
+            return None
+        try:
+            return open_image(img_path)
+        except Exception:
+            return None
+
+    image = await run_in_pool(_load_bg_image)
     raw_settings = profile_bg_settings_db.get(region, {}).get(uid, {})
     ret = ProfileBgSettings(
         image=image,
@@ -5569,10 +5624,34 @@ async def _(ctx: SekaiHandlerContext):
     vertical, legacy, args = _parse_profile_layout_args(args)
 
     uid = await get_player_bind_id(ctx)
-    profile = await get_basic_profile(ctx, uid, use_cache=True, use_remote_cache=False)
+    # 绑定账号确认后，将基础资料、自定义背景读取与可选 Suite 头像框查询并发执行。
+    bg_task = asyncio.create_task(get_profile_bg_settings(ctx, uid=uid))
+    detail_task = asyncio.create_task(
+        get_detailed_profile(
+            ctx, ctx.user_id, raise_exc=False, ignore_hide=True,
+            filter=['upload_time', 'userPlayerFrames'],
+            strict=False,
+        )
+    )
+    try:
+        profile = await get_basic_profile(ctx, uid, use_cache=True, use_remote_cache=False)
+        bg_settings, (detail_profile, _) = await asyncio.gather(bg_task, detail_task)
+    except BaseException:
+        for task in (bg_task, detail_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(bg_task, detail_task, return_exceptions=True)
+        raise
     logger.info(f"绘制名片 region={ctx.region} uid={uid}")
     return await ctx.asend_reply_msg(await get_image_cq(
-        await compose_profile_image(ctx, profile, vertical=vertical, legacy=legacy),
+        await compose_profile_image(
+            ctx,
+            profile,
+            vertical=vertical,
+            legacy=legacy,
+            bg_settings=bg_settings,
+            detail_profile=detail_profile,
+        ),
         low_quality=True, quality=95,
     ))
 

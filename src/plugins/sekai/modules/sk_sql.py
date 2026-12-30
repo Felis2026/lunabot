@@ -311,6 +311,194 @@ def _query_rows_sync(path: Path, sql: str, args=(), *, missing_table_ok: bool = 
                 raise
 
 
+def _has_rank_ts_index(conn: sqlite3.Connection) -> bool:
+    """检查 ranking 表是否存在以 (rank, ts) 为前导列的完整索引。"""
+    for row in conn.execute("PRAGMA index_list('ranking')").fetchall():
+        # 跳过带 WHERE 条件的部分索引，避免漏查全表档位。
+        if len(row) > 4 and row[4]:
+            continue
+        escaped_name = str(row[1]).replace('"', '""')
+        cols = [
+            col_row[2]
+            for col_row in conn.execute(f'PRAGMA index_info("{escaped_name}")').fetchall()
+        ]
+        if len(cols) >= 2 and cols[0] == "rank" and cols[1] == "ts":
+            return True
+    return False
+
+
+def _list_distinct_ranks_skip_scan(conn: sqlite3.Connection) -> list[int]:
+    """利用 (rank, ts) 索引跳扫枚举全部不同档位，避免扫描整张榜线表。"""
+    rows = conn.execute(
+        """
+        WITH RECURSIVE distinct_ranks(rank) AS (
+            SELECT MIN(rank) FROM ranking
+            UNION ALL
+            SELECT (
+                SELECT MIN(rank) FROM ranking WHERE rank > distinct_ranks.rank
+            )
+            FROM distinct_ranks
+            WHERE distinct_ranks.rank IS NOT NULL
+        )
+        SELECT rank FROM distinct_ranks
+        WHERE rank IS NOT NULL
+        ORDER BY rank
+        """
+    ).fetchall()
+    return [int(row[0]) for row in rows]
+
+
+def _query_latest_ranking_sync(path: Path, ranks: Optional[List[int]] = None) -> list:
+    if not path.is_file():
+        return []
+    with ranking_db_lock(path):
+        if not path.is_file():
+            return []
+        with closing(open_existing_db(path, "ro")) as conn:
+            try:
+                if _has_rank_ts_index(conn):
+                    target_ranks = (
+                        sorted({int(r) for r in ranks})
+                        if ranks
+                        else _list_distinct_ranks_skip_scan(conn)
+                    )
+                    rows = []
+                    for rank in target_ranks:
+                        row = conn.execute(
+                            "SELECT * FROM ranking WHERE rank = ? ORDER BY ts DESC, id DESC LIMIT 1",
+                            (rank,),
+                        ).fetchone()
+                        if row is not None:
+                            rows.append(row)
+                    return rows
+
+                # 历史无索引旧库回退单次扫描，避免按档位循环触发多次全表扫描。
+                if ranks:
+                    unique_ranks = sorted({int(r) for r in ranks})
+                    placeholders = ", ".join("?" for _ in unique_ranks)
+                    return conn.execute(
+                        f"""
+                        SELECT * FROM (
+                            SELECT
+                                *,
+                                ROW_NUMBER() OVER (PARTITION BY rank ORDER BY ts DESC, id DESC) as rn
+                            FROM ranking
+                            WHERE rank IN ({placeholders})
+                        )
+                        WHERE rn = 1
+                        ORDER BY rank
+                        """,
+                        unique_ranks,
+                    ).fetchall()
+                return conn.execute(
+                    """
+                    SELECT * FROM ranking WHERE id IN (
+                        SELECT MAX(id) FROM ranking GROUP BY rank
+                    ) ORDER BY rank
+                    """
+                ).fetchall()
+            except sqlite3.OperationalError as exc:
+                if _is_missing_table_error(exc):
+                    return []
+                raise
+
+
+def _query_first_ranking_after_sync(
+    path: Path,
+    after_ts: float,
+    ranks: Optional[List[int]] = None,
+) -> list:
+    if not path.is_file():
+        return []
+    with ranking_db_lock(path):
+        if not path.is_file():
+            return []
+        with closing(open_existing_db(path, "ro")) as conn:
+            try:
+                if _has_rank_ts_index(conn):
+                    target_ranks = (
+                        sorted({int(r) for r in ranks})
+                        if ranks
+                        else _list_distinct_ranks_skip_scan(conn)
+                    )
+                    rows = []
+                    for rank in target_ranks:
+                        row = conn.execute(
+                            "SELECT * FROM ranking WHERE rank = ? AND ts > ? ORDER BY ts ASC, id ASC LIMIT 1",
+                            (rank, after_ts),
+                        ).fetchone()
+                        if row is not None:
+                            rows.append(row)
+                    return rows
+
+                if ranks:
+                    unique_ranks = sorted({int(r) for r in ranks})
+                    placeholders = ", ".join("?" for _ in unique_ranks)
+                    return conn.execute(
+                        f"""
+                        SELECT * FROM (
+                            SELECT
+                                *,
+                                ROW_NUMBER() OVER (PARTITION BY rank ORDER BY ts ASC, id ASC) as rn
+                            FROM ranking
+                            WHERE rank IN ({placeholders}) AND ts > ?
+                        )
+                        WHERE rn = 1
+                        ORDER BY rank
+                        """,
+                        unique_ranks + [after_ts],
+                    ).fetchall()
+                return conn.execute(
+                    """
+                    SELECT * FROM ranking WHERE id IN (
+                        SELECT MIN(id) FROM ranking WHERE ts > ? GROUP BY rank
+                    ) ORDER BY rank
+                    """,
+                    (after_ts,),
+                ).fetchall()
+            except sqlite3.OperationalError as exc:
+                if _is_missing_table_error(exc):
+                    return []
+                raise
+
+
+def _query_rankings_by_uids_sync(
+    path: Path,
+    uids: List[str],
+    start_ts: Optional[float] = None,
+    end_ts: Optional[float] = None,
+    order_by: Optional[str] = None,
+) -> list:
+    if not uids or not path.is_file():
+        return []
+    with ranking_db_lock(path):
+        if not path.is_file():
+            return []
+        with closing(open_existing_db(path, "ro")) as conn:
+            try:
+                rows = []
+                # 分批避免 SQLite 占位符数量超限，复用同一短连接和读锁。
+                for idx in range(0, len(uids), 500):
+                    chunk = uids[idx:idx + 500]
+                    placeholders = ", ".join("?" for _ in chunk)
+                    sql = f"SELECT * FROM ranking WHERE uid IN ({placeholders})"
+                    args: list = list(chunk)
+                    if start_ts is not None:
+                        sql += " AND ts >= ?"
+                        args.append(start_ts)
+                    if end_ts is not None:
+                        sql += " AND ts <= ?"
+                        args.append(end_ts)
+                    if order_by is not None:
+                        sql += f" ORDER BY {order_by}"
+                    rows.extend(conn.execute(sql, args).fetchall())
+                return rows
+            except sqlite3.OperationalError as exc:
+                if _is_missing_table_error(exc):
+                    return []
+                raise
+
+
 async def _query_rankings(region: str, event_id: int, sql: str, args=()) -> List[Ranking]:
     rows = await run_in_pool(_query_rows_sync, ranking_db_path(region, event_id), sql, args)
     return [Ranking.from_row(row) for row in rows]
@@ -380,30 +568,44 @@ async def query_ranking(
     return await _query_rankings(region, event_id, sql, args)
 
 
-async def query_latest_ranking(region: str, event_id: int, ranks: List[int] = None) -> List[Ranking]:
-    if ranks:
-        placeholders = ", ".join("?" for _ in ranks)
-        sql = f"""
-            SELECT * FROM (
-                SELECT
-                    *,
-                    ROW_NUMBER() OVER (PARTITION BY rank ORDER BY ts DESC) as rn
-                FROM ranking
-                WHERE rank IN ({placeholders})
-            )
-            WHERE rn = 1
-            ORDER BY rank
-        """
-        return await _query_rankings(region, event_id, sql, ranks)
-    return await _query_rankings(
-        region,
-        event_id,
-        """
-        SELECT * FROM ranking WHERE id IN (
-            SELECT MAX(id) FROM ranking GROUP BY rank
-        ) ORDER BY rank
-        """,
+async def query_rankings_by_uids(
+    region: str,
+    event_id: int,
+    uids: List[str],
+    start_time: datetime = None,
+    end_time: datetime = None,
+    order_by: str = None,
+) -> Dict[str, List[Ranking]]:
+    """按多个 UID 一次查回榜线记录，并按 UID 分组返回。"""
+    unique_uids = list(dict.fromkeys(str(uid) for uid in uids if uid is not None))
+    if not unique_uids:
+        return {}
+    rows = await run_in_pool(
+        _query_rankings_by_uids_sync,
+        ranking_db_path(region, event_id),
+        unique_uids,
+        start_time.timestamp() if start_time is not None else None,
+        end_time.timestamp() if end_time is not None else None,
+        order_by,
     )
+    grouped: Dict[str, List[Ranking]] = {uid: [] for uid in unique_uids}
+    for row in rows:
+        item = Ranking.from_row(row)
+        grouped.setdefault(str(item.uid), []).append(item)
+    if order_by is None:
+        # 省去 SQL 临时排序，在内存中按各玩家记录时间与自增编号排序。
+        for items in grouped.values():
+            items.sort(key=lambda item: (item.time, item.id or 0))
+    return grouped
+
+
+async def query_latest_ranking(region: str, event_id: int, ranks: List[int] = None) -> List[Ranking]:
+    rows = await run_in_pool(
+        _query_latest_ranking_sync,
+        ranking_db_path(region, event_id),
+        ranks,
+    )
+    return [Ranking.from_row(row) for row in rows]
 
 
 async def query_ranking_observation_times(
@@ -481,31 +683,13 @@ async def query_first_ranking_after(
     after_time: datetime,
     ranks: List[int] = None,
 ) -> List[Ranking]:
-    if ranks:
-        placeholders = ", ".join("?" for _ in ranks)
-        sql = f"""
-            SELECT * FROM (
-                SELECT
-                    *,
-                    ROW_NUMBER() OVER (PARTITION BY rank ORDER BY ts ASC) as rn
-                FROM ranking
-                WHERE rank IN ({placeholders}) AND ts > ?
-            )
-            WHERE rn = 1
-            ORDER BY rank
-        """
-        params = list(ranks) + [after_time.timestamp()]
-        return await _query_rankings(region, event_id, sql, params)
-    return await _query_rankings(
-        region,
-        event_id,
-        """
-        SELECT * FROM ranking WHERE id IN (
-            SELECT MIN(id) FROM ranking WHERE ts > ? GROUP BY rank
-        ) ORDER BY rank
-        """,
-        (after_time.timestamp(),),
+    rows = await run_in_pool(
+        _query_first_ranking_after_sync,
+        ranking_db_path(region, event_id),
+        after_time.timestamp(),
+        ranks,
     )
+    return [Ranking.from_row(row) for row in rows]
 
 
 async def query_ranks_with_interval(

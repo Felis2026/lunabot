@@ -1,3 +1,6 @@
+import threading
+import time
+
 from ..utils import *
 
 
@@ -56,6 +59,11 @@ class CharacterNicknameData:
     mtime: float = 0.0
 
 _character_nickname_data = CharacterNicknameData()
+# 以不可变元组 (data, checked_at) 保存快照，保证无锁快路径读到一致的数据与时间戳。
+_character_nickname_cache: tuple[CharacterNicknameData, float] = (_character_nickname_data, 0.0)
+_CHARACTER_NICKNAME_CFG = Config('sekai.character_nicknames')
+_CHARACTER_NICKNAME_STAT_TTL_SECONDS = 5.0
+_character_nickname_lock = threading.Lock()
 
 # Runtime region scope is intentionally limited to CN/JP.
 # To restore legacy 5-region behavior, change this back to:
@@ -260,21 +268,32 @@ def get_character_next_birthday_dt(region: str, cid: int, dt: datetime = None) -
 
 # 获取角色昵称数据
 def get_character_nickname_data() -> CharacterNicknameData:
-    global _character_nickname_data
-    cfg = Config('sekai.character_nicknames')
-    mtime = cfg.mtime()
-    if mtime != _character_nickname_data.mtime:
-        data = CharacterNicknameData(mtime=mtime)
-        for item in cfg.get('nicknames'):
-            cid, nicknames = item['id'], item['nicknames']
-            data.first_nicknames[cid] = nicknames[0]
-            for nickname in nicknames:
-                data.nickname_ids.append((nickname, cid))
-                data.chara_nicknames.setdefault(cid, []).append(nickname)
-            data.chara_nicknames[cid].sort(key=lambda x: len(x), reverse=True)
-        data.nickname_ids.sort(key=lambda x: len(x[0]), reverse=True)
-        _character_nickname_data = data
-    return _character_nickname_data
+    """读取角色昵称映射并做短时 mtime 检查缓存，减少高频绘图的磁盘 stat 开销。"""
+    global _character_nickname_data, _character_nickname_cache
+    now = time.monotonic()
+    cached, checked_at = _character_nickname_cache
+    if checked_at > 0.0 and (now - checked_at) < _CHARACTER_NICKNAME_STAT_TTL_SECONDS:
+        return cached
+    with _character_nickname_lock:
+        now = time.monotonic()
+        cached, checked_at = _character_nickname_cache
+        if checked_at > 0.0 and (now - checked_at) < _CHARACTER_NICKNAME_STAT_TTL_SECONDS:
+            return cached
+        mtime = _CHARACTER_NICKNAME_CFG.mtime()
+        if mtime != cached.mtime or checked_at <= 0.0:
+            data = CharacterNicknameData(mtime=mtime)
+            for item in _CHARACTER_NICKNAME_CFG.get('nicknames'):
+                cid, nicknames = item['id'], item['nicknames']
+                data.first_nicknames[cid] = nicknames[0]
+                for nickname in nicknames:
+                    data.nickname_ids.append((nickname, cid))
+                    data.chara_nicknames.setdefault(cid, []).append(nickname)
+                data.chara_nicknames[cid].sort(key=lambda x: len(x), reverse=True)
+            data.nickname_ids.sort(key=lambda x: len(x[0]), reverse=True)
+            cached = data
+            _character_nickname_data = data
+        _character_nickname_cache = (cached, now)
+        return cached
 
 # 获取角色首个昵称，如果不存在则返回None
 def get_character_first_nickname(cid: int) -> Optional[str]:

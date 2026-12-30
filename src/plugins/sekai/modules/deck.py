@@ -21,6 +21,7 @@ from .profile import (
     get_detailed_profile, 
     get_detailed_profile_card, 
     get_detailed_profile_card_filter,
+    get_player_avatar_info_by_detailed_profile,
     get_card_full_thumbnail,
 )
 from .card import get_character_sd_image, get_unit_by_card_id, has_after_training
@@ -2338,6 +2339,38 @@ async def get_challenge_character_head(cid: int) -> Image.Image:
     return image.crop((3, 0, 237, 234)).resize((64, 64), Image.Resampling.LANCZOS)
 
 
+def _clone_deck_profile(
+    profile: dict,
+    *,
+    copy_cards: bool = False,
+    copy_honors: bool = False,
+    copy_areas: bool = False,
+) -> dict:
+    """按需定向复制组卡流程会修改的 Suite 字段，避免对只读大字段做整份深拷贝。"""
+    cloned = dict(profile)
+    if copy_cards and isinstance(profile.get('userCards'), list):
+        cloned['userCards'] = [
+            dict(card) if isinstance(card, dict) else card
+            for card in profile['userCards']
+        ]
+    if copy_honors and isinstance(profile.get('userHonors'), list):
+        cloned['userHonors'] = list(profile['userHonors'])
+    if copy_areas and isinstance(profile.get('userAreas'), list):
+        cloned['userAreas'] = [
+            {
+                **area,
+                'areaItems': [
+                    dict(item) if isinstance(item, dict) else item
+                    for item in area.get('areaItems', [])
+                ],
+            }
+            if isinstance(area, dict) and isinstance(area.get('areaItems'), list)
+            else (dict(area) if isinstance(area, dict) else area)
+            for area in profile['userAreas']
+        ]
+    return cloned
+
+
 # ================================ 烤森当前队伍计算 ================================ #
 async def get_current_mysekai_deck(
     ctx: SekaiHandlerContext,
@@ -2357,7 +2390,7 @@ async def get_current_mysekai_deck(
     )
 
     # 主队养成使用刚取得的个人信息；完整卡库和区域加成仍取本次Suite快照。
-    current_profile = deepcopy(profile)
+    current_profile = _clone_deck_profile(profile, copy_cards=True)
     owned_cards = {card['cardId']: card for card in current_profile['userCards']}
     basic_cards = {card['cardId']: card for card in basic_profile.get('userCards', [])}
     for card_id in card_ids:
@@ -2872,25 +2905,28 @@ async def compose_deck_recommend_image(
     else:
         # 用户信息
         with ProfileTimer("deckrec.get_detailed_profile"):
+            suite_filter_fields = [
+                'userGamedata',
+                'userDecks',
+                'userCards',
+                'userHonors',
+                'userMysekaiCanvases',
+                'userCharacters',
+                'userMysekaiGates',
+                'userMysekaiFixtureGameCharacterPerformanceBonuses',
+                'userAreas',
+            ]
+            # 仅挑战组卡依赖挑战队伍、最高分与打歌成绩，普通活动组卡跳过占比最大的 userMusicResults。
+            if recommend_type in ('challenge', 'challenge_all'):
+                suite_filter_fields.extend([
+                    'userChallengeLiveSoloDecks',
+                    'userChallengeLiveSoloResults',
+                    'userMusicResults',
+                ])
             profile, pmsg = await get_detailed_profile(
                 ctx, 
                 qid, 
-                filter=get_detailed_profile_card_filter(
-                    'userGamedata',
-                    'userDecks',
-                    'userCards',
-                    'userHonors',
-                    "userMysekaiCanvases",
-                    "userCharacters",
-                    "userMysekaiGates",
-                    "userMysekaiFixtureGameCharacterPerformanceBonuses",
-                    "userAreas", 
-                    'userChallengeLiveSoloDecks',
-                    'userChallengeLiveSoloHighScoreRewards',
-                    'userChallengeLiveSoloStages',
-                    'userChallengeLiveSoloResults',
-                    'userMusicResults',
-                ),
+                filter=get_detailed_profile_card_filter(*suite_filter_fields),
                 strict=False,
                 raise_exc=True, ignore_hide=True)
 
@@ -2904,9 +2940,18 @@ async def compose_deck_recommend_image(
             )
             uid = profile['userGamedata']['userId']
 
-    # 假设卡与牌子只改本次请求，不能污染抓包缓存或其他并发组卡的档案。
-    if is_preview or is_finale or additional.get('all_event_cards'):
-        profile = deepcopy(profile)
+    # 定向拷贝本次请求会修改的字段，避免污染抓包缓存或其他并发组卡请求。
+    use_current_deck = additional.get('use_current_deck', False)
+    area_item_level = additional.get('area_item_level', None)
+    need_copy_cards = bool(is_preview or additional.get('all_event_cards') or use_current_deck)
+    need_copy_honors = bool(is_finale)
+    need_copy_areas = area_item_level is not None
+    profile = _clone_deck_profile(
+        profile,
+        copy_cards=need_copy_cards,
+        copy_honors=need_copy_honors,
+        copy_areas=need_copy_areas,
+    )
     original_usercards = profile['userCards']
     assumed_cards_context: AssumedCardsContext | None = None
     assumed_usercards_by_id: dict[int, dict] = {}
@@ -3603,7 +3648,9 @@ async def compose_deck_recommend_image(
             )
         except: 
             return UNKNOWN_IMG
-    card_imgs, card_keys = [], []
+    # 合并准备前排卡面、WL 支援后排与顶部玩家头像，统一走受控线程池解码避免阻塞事件循环。
+    asset_requests = {}
+    front_card_keys = set()
     thumbnail_decks = ([current_mysekai_deck] if current_mysekai_deck is not None else []) + result_decks
     for deck in thumbnail_decks:
         for deckcard in deck.cards:
@@ -3626,11 +3673,9 @@ async def compose_deck_recommend_image(
                 'eventBonus': deckcard.event_bonus_rate,
             }
             card_key = f"{deckcard.card_id}_{deckcard.default_image}"
-            if card_key not in card_keys:
-                card_keys.append(card_key)
-                card_imgs.append(_get_thumb(card_ctx, card, pcard))
-    card_imgs = await asyncio.gather(*card_imgs)
-    card_imgs = { key : img for key, img in zip(card_keys, card_imgs) }
+            if card_key not in front_card_keys:
+                front_card_keys.add(card_key)
+                asset_requests[('front', card_key)] = lambda card_ctx=card_ctx, card=card, pcard=pcard: _get_thumb(card_ctx, card, pcard)
 
     # ================================ WL后排图片与满值标记 ================================ #
 
@@ -3638,6 +3683,7 @@ async def compose_deck_recommend_image(
     for deck in result_decks:
         for card in getattr(deck, 'support_deck_cards', []):
             support_card_ids.setdefault(get_support_card_image_key(card), card)
+
     async def get_support_thumbnail(card):
         """按后排实际养成状态读取缩略图，缺图时使用通用占位图。"""
         assumed = bool(assumed_cards_context and card.card_id in assumed_cards_context.assumed_card_ids)
@@ -3651,8 +3697,17 @@ async def compose_deck_recommend_image(
             })
         except Exception:
             return UNKNOWN_IMG
-    support_images = await asyncio.gather(*(get_support_thumbnail(card) for card in support_card_ids.values()))
-    support_thumbnails = dict(zip(support_card_ids, support_images))
+
+    for support_key, card in support_card_ids.items():
+        asset_requests[('support', support_key)] = lambda card=card: get_support_thumbnail(card)
+
+    if uid is not None:
+        asset_requests[('avatar',)] = lambda: get_player_avatar_info_by_detailed_profile(ctx, profile)
+
+    prepared_assets = await prepare_assets(asset_requests)
+    card_imgs = {key: prepared_assets[('front', key)] for key in front_card_keys}
+    support_thumbnails = {key: prepared_assets[('support', key)] for key in support_card_ids}
+    profile_avatar_info = prepared_assets.get(('avatar',))
 
     # ================================ 前排满值标记 ================================ #
 
@@ -3688,7 +3743,7 @@ async def compose_deck_recommend_image(
     with Canvas(bg=SEKAI_BLUE_BG).set_padding(BG_PADDING) as canvas:
         with VSplit().set_content_align('lt').set_item_align('lt').set_sep(16).set_padding(16):
             if uid is not None:
-                await get_detailed_profile_card(ctx, profile, pmsg)
+                await get_detailed_profile_card(ctx, profile, pmsg, avatar_info=profile_avatar_info)
 
             with VSplit().set_content_align('lt').set_item_align('lt').set_sep(16).set_padding(16).set_bg(roundrect_bg()):
                 # 标题
@@ -4750,9 +4805,8 @@ async def provide_preview_builder_source() -> dict:
         "jp", list(jp_paths.values()), current_jp_fingerprint,
     )
 
-    # 触发 WebJson 的异步下载/磁盘兜底，builder 只读取已经稳定落盘的缓存。
-    await musicmetas_json.get()
-    musicmetas_update_time = await musicmetas_json.get_update_time()
+    # 触发 WebJson 的同步刷新/磁盘缓存检查，确保 builder 拿到与时间戳一致的落盘文件。
+    _, musicmetas_update_time, _ = await musicmetas_json.get_snapshot(wait_refresh=True)
     musicmetas_path = musicmetas_json.file_cache_path
     assert musicmetas_path and os.path.isfile(musicmetas_path)
 
@@ -4901,7 +4955,7 @@ async def deckrec_update_data():
             current_masterdata_version = get_deckrec_masterdata_file_version(
                 ctx.region, masterdata_paths, masterdata_fingerprint,
             )
-            current_musicmetas_update_ts = await musicmetas_json.get_update_time()
+            current_musicmetas, current_musicmetas_update_ts, _ = await musicmetas_json.get_snapshot(wait_refresh=True)
             logger.debug(
                 f"组卡 {region} 当前 masterdata 版本: {current_masterdata_version} "
                 f"指纹: {masterdata_fingerprint[:8]} "
@@ -4937,8 +4991,7 @@ async def deckrec_update_data():
 
                 if with_musicmetas:
                     logger.info(f"为自动组卡加载 {ctx.region} musicmetas")
-                    musicmetas = await musicmetas_json.get()
-                    musicmetas = add_omakase_music(musicmetas)
+                    musicmetas = add_omakase_music(current_musicmetas)
                     add_payload_segment(payloads, b'musicmetas')
                     add_payload_segment(payloads, dumps_json(musicmetas, indent=False).encode('utf-8'))
                 

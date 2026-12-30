@@ -122,8 +122,10 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_ranking_rank_ts
         ON ranking (rank, ts);
-        CREATE INDEX IF NOT EXISTS idx_ranking_uid
-        ON ranking (uid);
+        CREATE INDEX IF NOT EXISTS idx_ranking_uid_ts
+        ON ranking (uid, ts);
+        CREATE INDEX IF NOT EXISTS idx_ranking_name_ts
+        ON ranking (name, ts);
         CREATE TABLE IF NOT EXISTS ranking_observation (
             rank INTEGER PRIMARY KEY,
             observed_ts REAL NOT NULL

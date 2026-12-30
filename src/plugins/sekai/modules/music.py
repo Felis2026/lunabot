@@ -1640,10 +1640,12 @@ async def query_character_anvo_entries(
 
     vocal_infos.sort(key=lambda x: (x['published_at'], x['music_id'], x['music_vocal_id']))
 
-    covers = await batch_gather(*[
-        get_music_cover(ctx, item['music_id'], max_res=256 * 256)
-        for item in vocal_infos
-    ])
+    cover_requests = {}
+    for item in vocal_infos:
+        mid = item['music_id']
+        if mid not in cover_requests:
+            cover_requests[mid] = lambda mid=mid: get_music_cover(ctx, mid, max_res=256 * 256)
+    covers_by_mid = await prepare_assets(cover_requests)
 
     return [
         AnvoEntry(
@@ -1652,10 +1654,10 @@ async def query_character_anvo_entries(
             title=item['title'],
             published_at=item['published_at'],
             chara_ids=item['chara_ids'],
-            cover_img=cover,
+            cover_img=covers_by_mid[item['music_id']],
             owned=item['owned'],
         )
-        for item, cover in zip(vocal_infos, covers)
+        for item in vocal_infos
     ]
 
 
@@ -2148,11 +2150,16 @@ async def compose_music_list_image(
     ctx: SekaiHandlerContext, diff: str, lv_musics: List[Tuple[Union[int, MusicLevel], List[Dict]]], qid: int, 
     show_id: bool, show_leak: bool, play_result_filter: List[str] = None, show_constant: bool = False,
 ) -> Image.Image:
-    for i in range(len(lv_musics)):
-        lv, musics = lv_musics[i]
-        covers = await batch_gather(*[get_music_cover_thumb(ctx, m['id']) for m in musics])
-        for m, cover in zip(musics, covers):
-            m['cover_img'] = cover
+    cover_requests = {}
+    for _, musics in lv_musics:
+        for m in musics:
+            mid = m['id']
+            if mid not in cover_requests:
+                cover_requests[mid] = lambda mid=mid: get_music_cover_thumb(ctx, mid)
+    covers_by_mid = await prepare_assets(cover_requests)
+    for _, musics in lv_musics:
+        for m in musics:
+            m['cover_img'] = covers_by_mid[m['id']]
         
     profile, err_msg = await get_detailed_profile(
         ctx, 
@@ -2426,7 +2433,13 @@ async def compose_music_brief_list_image(
     hide_num = max(0, len(musics) - MAX_NUM)
     musics = musics[:MAX_NUM]
             
-    covers = await batch_gather(*[get_music_cover_thumb(ctx, m['id']) for m in musics])
+    cover_requests = {}
+    for m in musics:
+        mid = m['id']
+        if mid not in cover_requests:
+            cover_requests[mid] = lambda mid=mid: get_music_cover_thumb(ctx, mid)
+    covers_by_mid = await prepare_assets(cover_requests)
+    covers = [covers_by_mid[m['id']] for m in musics]
     diff_infos = [await get_music_diff_info(ctx, m['id']) for m in musics]
 
     with Canvas(bg=SEKAI_BLUE_BG).set_padding(BG_PADDING) as canvas:
@@ -2760,9 +2773,15 @@ async def compose_best30_image(ctx: SekaiHandlerContext, qid: int) -> Image.Imag
         constant_results = constant_results[:30]
         user_rating = sum([cr['rating'] for cr in constant_results]) / 30
 
-    music_covers = await batch_gather(*[get_music_cover_thumb(ctx, cr['mid']) for cr in constant_results])
-    for cr, cover in zip(constant_results, music_covers):
-        cr['cover'] = cover
+    # 同一首歌可能以 Master 与 Append 同时上榜，按曲目 ID 去重准备后再按键回填。
+    cover_requests = {}
+    for cr in constant_results:
+        mid = cr['mid']
+        if mid not in cover_requests:
+            cover_requests[mid] = lambda mid=mid: get_music_cover_thumb(ctx, mid)
+    covers_by_mid = await prepare_assets(cover_requests)
+    for cr in constant_results:
+        cr['cover'] = covers_by_mid[cr['mid']]
     
     # 绘图
     with Canvas(bg=SEKAI_BLUE_BG).set_padding(BG_PADDING) as canvas:

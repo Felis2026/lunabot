@@ -874,20 +874,19 @@ async def compose_mysekai_harvest_map_image(ctx: SekaiHandlerContext, harvest_ma
 @resource_prepare_scope()
 async def compose_mysekai_res_image(ctx: SekaiHandlerContext, qid: int, show_harvested: bool, check_time: bool) -> List[Image.Image]:
     """绘制玩家 MySekai 资源分布，返回图片列表。"""
-    with ProfileTimer("msr.get_basic_profile"):
+    with ProfileTimer("msr.fetch_profile_and_mysekai"):
         uid = await get_player_bind_id(ctx)
 
-        # 字节服额外验证
+        # 字节服额外验证必须在并发拉取前完成，避免未授权账号触发抓包与资料请求。
         if bd_limit_uid := get_bd_msr_limit_uid(ctx, qid):
             if bd_limit_uid != uid:
                 raise MsrIdNotMatchException(f"""
 你当前绑定ID与该指令限制ID（{process_hide_uid(ctx, bd_limit_uid, keep=6)}）不符，无法查询数据。发送\"/msr换绑\"可更换限制ID为当前绑定ID（一周内仅可换绑一次）
 """.strip())
 
-        basic_profile = await get_basic_profile(ctx, uid)
-
-    with ProfileTimer("msr.get_mysekai_info"):
-        mysekai_info, pmsg = await get_mysekai_info(ctx, qid, raise_exc=True)
+        mysekai_info, pmsg, basic_profile = await _fetch_mysekai_info_and_basic_profile(
+            ctx, qid, mysekai_first=False, uid=uid,
+        )
 
     upload_time = datetime.fromtimestamp(mysekai_info['upload_time'] / 1000)
     if upload_time < get_mysekai_last_refresh_time_and_reason(ctx)[0] and check_time:
@@ -1163,9 +1162,9 @@ async def compose_mysekai_fixture_list_image(
     # 获取玩家已获得的蓝图对应的家具ID
     obtained_fids = None
     if qid:
-        uid = await get_player_bind_id(ctx)
-        basic_profile = await get_basic_profile(ctx, uid)
-        mysekai_info, mimsg = await get_mysekai_info(ctx, qid, raise_exc=True)
+        mysekai_info, mimsg, basic_profile = await _fetch_mysekai_info_and_basic_profile(
+            ctx, qid, mysekai_first=False,
+        )
 
         assert_and_reply(
             'updatedResources' in mysekai_info,
@@ -1197,6 +1196,12 @@ async def compose_mysekai_fixture_list_image(
     main_genre_obtained, main_genre_all = {}, {}
     sub_genre_obtained, sub_genre_all = {}, {}
 
+    # 预提取角色生日家具后缀，避免在千余件家具外层循环中重复查询角色表。
+    birthday_suffixes = [
+        (f"（{chara['givenName']}）", chara['id'])
+        for chara in await ctx.md.game_characters.get()
+    ]
+
     # 获取需要的家具信息
     fixtures = {}
     all_fixtures = []
@@ -1208,10 +1213,10 @@ async def compose_mysekai_fixture_list_image(
         
         fname = item['name']
         is_birthday = False
-        for chara in await ctx.md.game_characters.get():
-            if fname.endswith(f"（{chara['givenName']}）"):
+        for suffix, cid in birthday_suffixes:
+            if fname.endswith(suffix):
                 is_birthday = True
-                birthday_cids[fid] = chara['id']
+                birthday_cids[fid] = cid
                 break
                 
         ftype = item['mysekaiFixtureType']
@@ -1256,11 +1261,31 @@ async def compose_mysekai_fixture_list_image(
             sub_genre_all[main_genre_id][sub_genre_id] += 1
             sub_genre_obtained[main_genre_id][sub_genre_id] += obtained
     
-    # 获取家具图标
-    fixture_icons = {}
-    result = await batch_gather(*[get_mysekai_fixture_icon(ctx, item) for item in all_fixtures])
-    for fixture, icon in zip(all_fixtures, result):
-        fixture_icons[fixture['id']] = icon
+    # 合并准备家具图标与各级分类图标，走受控线程池解码并避免绘图循环内串行读图。
+    fixture_requests = {}
+    for item in all_fixtures:
+        fid = item['id']
+        if ('fixture', fid) not in fixture_requests:
+            fixture_requests[('fixture', fid)] = lambda item=item: get_mysekai_fixture_icon(ctx, item)
+    for main_genre_id in sorted(fixtures.keys()):
+        if count_dict(fixtures[main_genre_id], 2) == 0:
+            continue
+        fixture_requests[('main_genre', main_genre_id)] = (
+            lambda gid=main_genre_id: get_mysekai_fixture_genre_name_and_image(ctx, gid, True)
+        )
+        if len(fixtures[main_genre_id]) > 1:
+            for sub_genre_id in sorted(fixtures[main_genre_id].keys()):
+                if sub_genre_id != -1 and len(fixtures[main_genre_id][sub_genre_id]) > 0:
+                    key = ('sub_genre', sub_genre_id)
+                    if key not in fixture_requests:
+                        fixture_requests[key] = (
+                            lambda gid=sub_genre_id: get_mysekai_fixture_genre_name_and_image(ctx, gid, False)
+                        )
+    prepared_fixture_assets = await prepare_assets(fixture_requests)
+    fixture_icons = {
+        item['id']: prepared_fixture_assets[('fixture', item['id'])]
+        for item in all_fixtures
+    }
 
     text_color = (75, 75, 75)
 
@@ -1283,7 +1308,7 @@ async def compose_mysekai_fixture_list_image(
 
                     with VSplit().set_content_align('lt').set_item_align('lt').set_sep(8).set_item_bg(roundrect_bg()).set_padding(8):
                         # 标签
-                        main_genre_name, main_genre_image = await get_mysekai_fixture_genre_name_and_image(ctx, main_genre_id, True)
+                        main_genre_name, main_genre_image = prepared_fixture_assets[('main_genre', main_genre_id)]
                         with HSplit().set_content_align('c').set_item_align('c').set_sep(5).set_omit_parent_bg(True):
                             ImageBox(main_genre_image, size=(None, 30), use_alphablend=True).set_bg(RoundRectBg(fill=(100,100,100,255), radius=2))
                             TextBox(main_genre_name, TextStyle(font=DEFAULT_HEAVY_FONT, size=20, color=text_color))
@@ -1298,7 +1323,7 @@ async def compose_mysekai_fixture_list_image(
                             with VSplit().set_content_align('lt').set_item_align('lt').set_sep(8).set_padding(8):
                                 # 标签
                                 if sub_genre_id != -1 and len(fixtures[main_genre_id]) > 1:  # 无二级分类或只有1个二级分类的不加标签
-                                    sub_genre_name, sub_genre_image = await get_mysekai_fixture_genre_name_and_image(ctx, sub_genre_id, False)
+                                    sub_genre_name, sub_genre_image = prepared_fixture_assets[('sub_genre', sub_genre_id)]
                                     with HSplit().set_content_align('c').set_item_align('c').set_sep(5):
                                         ImageBox(sub_genre_image, size=(None, 23), use_alphablend=True).set_bg(RoundRectBg(fill=(100,100,100,255), radius=2))
                                         TextBox(sub_genre_name, TextStyle(font=DEFAULT_BOLD_FONT, size=15, color=text_color))
@@ -1905,9 +1930,11 @@ async def _fetch_mysekai_info_and_basic_profile(
     qid: int,
     *,
     mysekai_first: bool = True,
+    uid: str = None,
 ) -> Tuple[dict, str, dict]:
     """先校验绑定账号，再并发拉取 MySekai 抓包数据与基础资料，按指定优先级传播异常。"""
-    uid = await get_player_bind_id(ctx)
+    if uid is None:
+        uid = await get_player_bind_id(ctx)
     ms_res, bp_res = await asyncio.gather(
         get_mysekai_info(ctx, qid, raise_exc=True),
         get_basic_profile(ctx, uid),
@@ -1955,9 +1982,16 @@ async def compose_mysekai_musicrecord_image(ctx: SekaiHandlerContext, qid: int, 
                 obtained_num += 1
                 category_obtained_num[tag] += 1
 
-    music_covers = {}
-    for tag, mids in category_mids.items():
-        music_covers[tag] = await batch_gather(*[get_music_cover_thumb(ctx, i) for i in mids])
+    cover_requests = {}
+    for mids in category_mids.values():
+        for mid in mids:
+            if mid not in cover_requests:
+                cover_requests[mid] = lambda mid=mid: get_music_cover_thumb(ctx, mid)
+    covers_by_mid = await prepare_assets(cover_requests)
+    music_covers = {
+        tag: [covers_by_mid[mid] for mid in mids]
+        for tag, mids in category_mids.items()
+    }
         
     with Canvas(bg=SEKAI_BLUE_BG).set_padding(BG_PADDING) as canvas:
         with VSplit().set_content_align('lt').set_item_align('lt').set_sep(16) as vs:
@@ -2062,10 +2096,12 @@ async def compose_mysekai_talk_list_image(
         all_fixtures.append(item)
     
     # 获取家具图标
-    fixture_icons = {}
-    result = await batch_gather(*[get_mysekai_fixture_icon(ctx, item) for item in all_fixtures])
-    for fixture, icon in zip(all_fixtures, result):
-        fixture_icons[fixture['id']] = icon
+    fixture_icon_requests = {}
+    for item in all_fixtures:
+        fid = item['id']
+        if fid not in fixture_icon_requests:
+            fixture_icon_requests[fid] = lambda item=item: get_mysekai_fixture_icon(ctx, item)
+    fixture_icons = await prepare_assets(fixture_icon_requests)
 
     # 获取家具对应的角色对话已读情况
     if cid:
@@ -2207,6 +2243,23 @@ async def compose_mysekai_talk_list_image(
                 TextBox(f"x{noread_num}", TextStyle(font=DEFAULT_FONT, size=12, color=(255, 0, 0))).set_offset((5, 5))
 
     text_color = (75, 75, 75)
+
+    # 在进入 Canvas 绘图前统一准备单人分类图标与多人对话角色头像，避免绘图期间串行读图。
+    talk_ui_requests = {}
+    for main_genre_id in sorted(single_talk_fixtures.keys()):
+        if count_dict(single_talk_fixtures[main_genre_id], 2) > 0:
+            talk_ui_requests[('main_genre', main_genre_id)] = (
+                lambda gid=main_genre_id: get_mysekai_fixture_genre_name_and_image(ctx, gid, True)
+            )
+    for fids, item in fids_multi_reads.items():
+        if not fids or item['total'] == item['read']:
+            continue
+        for cuids in item['cuids_set']:
+            for cuid in cuids:
+                key = ('chara', cuid)
+                if key not in talk_ui_requests:
+                    talk_ui_requests[key] = lambda cuid=cuid: get_chara_icon_by_chara_unit_id(ctx, cuid)
+    prepared_talk_ui = await prepare_assets(talk_ui_requests)
                                         
     # 绘制
     with Canvas(bg=SEKAI_BLUE_BG).set_padding(BG_PADDING) as canvas:
@@ -2248,7 +2301,7 @@ async def compose_mysekai_talk_list_image(
 
                     with VSplit().set_content_align('lt').set_item_align('lt').set_sep(8).set_padding(8):
                         # 标签
-                        main_genre_name, main_genre_image = await get_mysekai_fixture_genre_name_and_image(ctx, main_genre_id, True)
+                        main_genre_name, main_genre_image = prepared_talk_ui[('main_genre', main_genre_id)]
                         with HSplit().set_content_align('c').set_item_align('c').set_sep(5).set_omit_parent_bg(True):
                             ImageBox(main_genre_image, size=(None, 30), use_alphablend=True).set_bg(RoundRectBg(fill=(100,100,100,255), radius=2))
                             TextBox(main_genre_name, TextStyle(font=DEFAULT_HEAVY_FONT, size=20, color=text_color))
@@ -2281,7 +2334,7 @@ async def compose_mysekai_talk_list_image(
                             for cuids in item['cuids_set']:
                                 with HSplit().set_content_and_item_align('c').set_sep(5).set_padding(4).set_bg(roundrect_bg()):
                                     for cuid in cuids:
-                                        ImageBox(await get_chara_icon_by_chara_unit_id(ctx, cuid), size=(None, 45))
+                                        ImageBox(prepared_talk_ui[('chara', cuid)], size=(None, 45))
 
                 if not has_multi:
                     TextBox("全部已读", TextStyle(font=DEFAULT_BOLD_FONT, size=20, color=(50, 150, 50))).set_padding(4)

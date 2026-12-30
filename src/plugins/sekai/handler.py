@@ -6,6 +6,7 @@ from .asset import (
     RegionMasterDataCollection, 
     RegionRipAssetManger,
     StaticImageRes,
+    get_default_static_image_res,
 )
 
 HELP_DOC_PATH = "helps/sekai.md"
@@ -53,7 +54,7 @@ class SekaiHandlerContext(HandlerContext):
         ctx.region = region
         ctx.md = RegionMasterDataCollection(region)
         ctx.rip = RegionRipAssetManger.get(region)
-        ctx.static_imgs = StaticImageRes()
+        ctx.static_imgs = get_default_static_image_res()
         ctx.create_from_region = True
         ctx.prefix_arg = None
         ctx.data_mode_arg = None
@@ -82,7 +83,7 @@ class SekaiHandlerContext(HandlerContext):
         params["region"] = region
         params["md"] = RegionMasterDataCollection(region)
         params["rip"] = RegionRipAssetManger.get(region)
-        params["static_imgs"] = StaticImageRes()
+        params["static_imgs"] = get_default_static_image_res()
         return SekaiHandlerContext(**params)
     
     def block_region(self, key="", timeout=3*60, err_msg: str = None):
@@ -209,7 +210,7 @@ class SekaiCmdHandler(CmdHandler):
             params['original_trigger_cmd'] = original_trigger_cmd
             params['md'] = RegionMasterDataCollection(cmd_region)
             params['rip'] = RegionRipAssetManger.get(cmd_region)
-            params['static_imgs'] = StaticImageRes()
+            params['static_imgs'] = get_default_static_image_res()
             params['create_from_region'] = False
             params['prefix_arg'] = prefix_arg
             params['uid_arg'] = uid_arg
