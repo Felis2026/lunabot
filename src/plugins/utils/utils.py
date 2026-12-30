@@ -858,15 +858,31 @@ def load_json(file_path: str) -> dict:
         return orjson.loads(file.read())
     
 def dump_json(data: dict, file_path: str, indent: bool = True) -> None:
-    os.makedirs(os.path.dirname(file_path), exist_ok=True)
-    # 首先保存到临时文件，保存成功后再替换原文件，避免写入过程中程序崩溃导致文件损坏
-    tmp_path = f"{file_path}.tmp"
-    with open(tmp_path, 'wb') as file:
-        buffer = orjson.dumps(data, option=orjson.OPT_INDENT_2 if indent else 0)
-        file.write(buffer)
-    os.replace(tmp_path, file_path)
-    try: os.remove(tmp_path)
-    except: pass
+    buffer = orjson.dumps(data, option=orjson.OPT_INDENT_2 if indent else 0)
+    parent = os.path.dirname(file_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    # 写入进程与线程唯一的临时文件再原子替换，避免并发写盘冲突或半截损坏。
+    tmp_path: str | None = f"{file_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp_path, 'wb') as file:
+            file.write(buffer)
+        for attempt in range(8):
+            try:
+                os.replace(tmp_path, file_path)
+                tmp_path = None
+                break
+            except PermissionError:
+                # Windows 下并发替换或读盘未释放共享锁时短暂退避重试。
+                if os.name != 'nt' or attempt == 7:
+                    raise
+                time.sleep(0.005 * (attempt + 1))
+    finally:
+        if tmp_path is not None:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 def loads_json(s: str | bytes) -> dict:
     return orjson.loads(s)
